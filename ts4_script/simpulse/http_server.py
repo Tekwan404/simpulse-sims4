@@ -135,7 +135,13 @@ class SimPulseHTTPServer(object):
 
                 if path == "/api/health":
                     from simpulse.interactions import is_injected
-                    self._send_json({"ok": True, "mod": "SimPulse", "interactionInjected": is_injected(), "ts": time.time()})
+                    self._send_json({
+                        "ok": True,
+                        "mod": "SimPulse",
+                        "interactionInjected": is_injected(),
+                        "lastActionDebug": getattr(parent.bridge, "_last_action_debug", {}),
+                        "ts": time.time(),
+                    })
                     return
 
                 if path.startswith("/api/portrait/"):
@@ -418,11 +424,43 @@ class SimPulseHTTPServer(object):
                     self._send_json({"ok": True, "thread": th})
                     return
 
+                if path == "/api/lot/start_chat":
+                    targets = body.get("targets", [])
+                    results = []
+                    for t in targets:
+                        sid = t.get("id") if isinstance(t, dict) else str(t)
+                        if sid:
+                            r = parent._run_on_main(lambda s=sid: parent.bridge.ensure_sims_chatting(s, force=False))
+                            results.append(r or {"ok": False})
+                    self._send_json({"ok": True, "results": results})
+                    return
+
                 if path == "/api/lot/say":
+                    raw_targets = body.get("targets", [])
+                    chk = parent._run_on_main(lambda: parent.bridge.check_lot_targets(raw_targets)) or {"valid": raw_targets, "departed": []}
+                    valid_targets = chk.get("valid") or []
+                    departed = chk.get("departed") or []
+                    if not valid_targets and departed:
+                        parent._run_on_main(parent.bridge.restore_speed_after_input)
+                        dep_name = departed[0].get("name", "Персонаж")
+                        self._send_json({
+                            "ok": False,
+                            "ended": True,
+                            "reason": departed[0].get("reason", "departed"),
+                            "error": "{} уже ушёл(ла) слишком далеко — разговор на участке завершён.".format(dep_name),
+                        })
+                        return
+
+                    # Immediately bring valid targets into a shared SocialGroup so they meet and stay talking
+                    for vt in valid_targets:
+                        vsid = vt.get("id") if isinstance(vt, dict) else str(vt)
+                        if vsid:
+                            parent._run_on_main(lambda s=vsid: parent.bridge.ensure_sims_chatting(s, force=False))
+
                     ai_replies = None
                     if parent.backend:
                         ai_res = parent.backend.post("/api/ai/lot", {
-                            "targets": body.get("targets", []),
+                            "targets": valid_targets,
                             "text": body.get("text", ""),
                             "topic": body.get("topic", ""),
                             "tone": body.get("tone", ""),
@@ -434,6 +472,8 @@ class SimPulseHTTPServer(object):
                                 "nearbySims": game.get("lot", {}).get("nearbySims", []),
                             },
                         }, timeout=22.0)
+                        # Restore game speed BEFORE executing animations so Sims start moving & reacting right away
+                        parent._run_on_main(parent.bridge.restore_speed_after_input)
                         if ai_res and ai_res.get("ok"):
                             ai_replies = ai_res.get("replies")
                             for rr in (ai_replies or []):
@@ -443,20 +483,21 @@ class SimPulseHTTPServer(object):
                                 sid = rr.get("simId")
                                 if (f_d or r_d) and sid:
                                     parent._run_on_main(lambda s=sid, fd=f_d, rd=r_d: parent.bridge.apply_relationship_delta(s, fd, rd))
-                                if act and act != "none" and sid:
+                                if sid:
                                     parent._run_on_main(lambda s=sid, a=act: parent.bridge.execute_sim_action(s, a))
                                 emo = rr.get("emotion")
                                 if emo and sid:
                                     parent._run_on_main(lambda s=sid, e=emo: parent.bridge.apply_emotion_buff(s, e))
+                    else:
+                        parent._run_on_main(parent.bridge.restore_speed_after_input)
                     res = parent.store.send_lot_say(
-                        targets=body.get("targets", []),
+                        targets=valid_targets,
                         text=body.get("text", ""),
                         active_sim_name=active_name,
                         game_time=game_time,
                         lot_name=lot_name,
                         ai_replies=ai_replies,
                     )
-                    parent._run_on_main(parent.bridge.restore_speed_after_input)
                     self._send_json(res)
                     return
 

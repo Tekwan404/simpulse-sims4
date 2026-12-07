@@ -41,6 +41,8 @@ class GameBridge(object):
         self.store = store
         self._saved_speed = None
         self._lock = threading.RLock()
+        self._action_cache = None
+        self._last_action_debug = {}
         self._cached_snapshot = self._demo_snapshot()
 
     def _demo_snapshot(self):
@@ -79,6 +81,8 @@ class GameBridge(object):
                     "firstName": "Елена",
                     "mood": "Счастье",
                     "onLot": True,
+                    "distance": 2.2,
+                    "inChatGroup": True,
                     "friendship": 74,
                     "romance": 18,
                     "traits": ["Весёлая", "Меломанка", "Добрая"],
@@ -93,6 +97,8 @@ class GameBridge(object):
                     "firstName": "Марк",
                     "mood": "Уверенность",
                     "onLot": True,
+                    "distance": 3.4,
+                    "inChatGroup": False,
                     "friendship": 62,
                     "romance": 0,
                     "traits": ["Самоуверенный", "Мастер на все руки", "Гурман"],
@@ -404,6 +410,26 @@ class GameBridge(object):
                     pass
 
                 sx, sy = self._estimate_screen_anchor(inst, active_sim, idx)
+                distance = None
+                in_chat_group = False
+                if on_lot and inst is not None and active_sim is not None:
+                    try:
+                        p = inst.position
+                        a = active_sim.position
+                        distance = round(math.hypot(float(p.x - a.x), float(p.z - a.z)), 1)
+                    except Exception:
+                        distance = None
+                    try:
+                        if hasattr(active_sim, "is_in_group_with"):
+                            in_chat_group = bool(active_sim.is_in_group_with(inst))
+                        elif hasattr(active_sim, "get_groups_for_sim_gen"):
+                            for g in active_sim.get_groups_for_sim_gen():
+                                if inst in g:
+                                    in_chat_group = True
+                                    break
+                    except Exception:
+                        in_chat_group = False
+
                 contacts.append({
                     "id": sid,
                     "name": full_name,
@@ -415,6 +441,8 @@ class GameBridge(object):
                     "mood": mood_ru,
                     "needs": self._get_needs(si),
                     "onLot": bool(on_lot),
+                    "distance": distance,
+                    "inChatGroup": bool(in_chat_group),
                     "friendship": friendship,
                     "romance": romance,
                     "relBits": rel_bits,
@@ -526,80 +554,311 @@ class GameBridge(object):
         except Exception:
             return {"ok": False}
 
-    def bring_sim_closer(self, sim_id):
-        """Pushes a friendly chat/approach interaction so the target Sim walks closer to the active Sim."""
+    def _find_sim_instance(self, sim_id):
+        if not IN_TS4 or sim_id is None:
+            return None
+        try:
+            sid = str(sim_id)
+            for inst in services.sim_info_manager().instanced_sims_gen():
+                if str(inst.sim_id) == sid:
+                    return inst
+        except Exception:
+            pass
+        return None
+
+    def _find_active_chat_si(self, sim_inst, other_inst):
+        if not IN_TS4 or sim_inst is None or other_inst is None:
+            return None
+        try:
+            all_ints = []
+            if hasattr(sim_inst, "si_state"):
+                all_ints.extend(list(sim_inst.si_state))
+            if hasattr(sim_inst, "queue"):
+                all_ints.extend(list(sim_inst.queue))
+            for si in all_ints:
+                if getattr(si, "finishing", False):
+                    continue
+                sname = getattr(si, "__name__", "").lower()
+                aff_name = getattr(getattr(si, "affordance", None), "__name__", "").lower()
+                is_social = getattr(si, "is_social", False) or ("chat" in sname) or ("chat" in aff_name)
+                if not is_social:
+                    continue
+                tgt = getattr(si, "target", None)
+                if tgt == other_inst:
+                    return si
+                sg = getattr(si, "social_group", None)
+                if sg is not None and other_inst in sg:
+                    return si
+        except Exception:
+            pass
+        return None
+
+    def _resolve_social_affordances(self):
+        """Lazily scans loaded TS4 Base Game interactions to resolve real SocialSuperInteraction & SocialMixerInteraction types."""
+        if self._action_cache is not None:
+            return self._action_cache
+        cache = {"chat": None, "hug": [], "flirt": [], "joke": [], "argue": [], "compliment": []}
         if not IN_TS4:
-            return {"ok": True, "demo": True, "message": "Сим подходит ближе (демо-режим вне игры)."}
+            self._action_cache = cache
+            return cache
         try:
             import sims4.resources
-            from interactions.context import InteractionContext
+            from interactions.social.social_mixer_interaction import SocialMixerInteraction
+
+            affordance_mgr = services.get_instance_manager(sims4.resources.Types.INTERACTION)
+            chat_key = sims4.resources.get_resource_key(13998, sims4.resources.Types.INTERACTION)
+            cache["chat"] = affordance_mgr.get(chat_key)
+
+            excluded = (
+                "toddler", "infant", "child", "pet", "dog", "cat", "horse",
+                "ghost", "vampire", "werewolf", "mermaid", "spellcaster",
+                "phone", "text", "call", "npc", "autonomous", "death", "grim",
+                "bathe", "sleep", "sit", "table", "bar", "pool", "bed", "alien",
+            )
+            buckets = {"hug": [], "flirt": [], "joke": [], "argue": [], "compliment": []}
+
+            for aff in affordance_mgr.types.values():
+                try:
+                    name = getattr(aff, "__name__", "").lower()
+                    if not name:
+                        continue
+                    if cache["chat"] is None and name == "sim_chat":
+                        cache["chat"] = aff
+                        continue
+                    if "mixer_social" not in name:
+                        continue
+                    if any(ex in name for ex in excluded):
+                        continue
+                    if not issubclass(aff, SocialMixerInteraction):
+                        continue
+
+                    score_bonus = 0
+                    if "alwayson" in name:
+                        score_bonus += 40
+                    if "targeted" in name:
+                        score_bonus += 25
+                    if "basic" in name or "intro" in name:
+                        score_bonus += 10
+                    score_bonus -= min(30, len(name) // 4)
+
+                    if "hug" in name and ("friendly" in name or "affection" in name):
+                        buckets["hug"].append((score_bonus + (20 if "mixer_social_hug" in name else 0), aff))
+                    if ("flirt" in name or "complimentappearance" in name) and "romance" in name:
+                        buckets["flirt"].append((score_bonus + (20 if "mixer_social_flirt" in name else 0), aff))
+                    if ("telljoke" in name or "joke" in name) and "funny" in name:
+                        buckets["joke"].append((score_bonus + (20 if "telljoke" in name else 0), aff))
+                    if ("argue" in name or "insult" in name or "yellat" in name) and "mean" in name:
+                        buckets["argue"].append((score_bonus + (20 if "argue" in name or "insult" in name else 0), aff))
+                    if "compliment" in name and "friendly" in name:
+                        buckets["compliment"].append((score_bonus + (20 if "compliment" in name else 0), aff))
+                except Exception:
+                    continue
+
+            for key, items in buckets.items():
+                items.sort(key=lambda pair: pair[0], reverse=True)
+                cache[key] = [pair[1] for pair in items[:4]]
+        except Exception as exc:
+            self._last_action_debug = {"resolveError": str(exc)}
+
+        self._action_cache = cache
+        return cache
+
+    def check_lot_targets(self, targets):
+        """Verifies whether on-lot dialogue targets are still on the lot and within conversation distance."""
+        if not IN_TS4:
+            return {"ok": True, "valid": list(targets or []), "departed": []}
+        try:
+            client = services.client_manager().get_first_client()
+            if client is None or client.active_sim is None:
+                return {"ok": True, "valid": list(targets or []), "departed": []}
+            active_sim = client.active_sim
+            a_pos = active_sim.position
+            valid = []
+            departed = []
+            for t in (targets or []):
+                sid = t.get("id") if isinstance(t, dict) else str(t)
+                tname = (t.get("name") or t.get("firstName") or "Персонаж") if isinstance(t, dict) else "Персонаж"
+                inst = self._find_sim_instance(sid)
+                if inst is None:
+                    departed.append({"id": sid, "name": tname, "reason": "off_lot", "distance": 999.0})
+                    continue
+                try:
+                    p = inst.position
+                    dist = math.hypot(float(p.x - a_pos.x), float(p.z - a_pos.z))
+                except Exception:
+                    dist = 0.0
+                if dist > 16.0:
+                    departed.append({"id": sid, "name": tname, "reason": "too_far", "distance": round(dist, 1)})
+                else:
+                    valid.append(t)
+            return {"ok": True, "valid": valid, "departed": departed}
+        except Exception as exc:
+            return {"ok": True, "valid": list(targets or []), "departed": [], "error": str(exc)}
+
+    def ensure_sims_chatting(self, sim_id, force=False):
+        """Brings active_sim and target_inst together into a shared TS4 SocialGroup (sim_Chat) so they face each other and do not wander off."""
+        if not IN_TS4:
+            return {"ok": True, "demo": True, "message": "Сим подходит ближе (вне игры)."}
+        try:
+            import sims4.resources
+            from interactions.context import InteractionContext, QueueInsertStrategy
             from interactions.priority import Priority
 
             client = services.client_manager().get_first_client()
             if client is None or client.active_sim is None:
                 return {"ok": False, "message": "Нет активного сима."}
             active_sim = client.active_sim
-            target_inst = None
-            for inst in services.sim_info_manager().instanced_sims_gen():
-                if str(inst.sim_id) == str(sim_id):
-                    target_inst = inst
-                    break
+            target_inst = self._find_sim_instance(sim_id)
             if target_inst is None:
-                return {"ok": False, "message": "Персонаж сейчас не на текущем участке."}
+                return {"ok": False, "left": True, "message": "Персонаж сейчас не на текущем участке."}
 
-            affordance_mgr = services.get_instance_manager(sims4.resources.Types.INTERACTION)
-            chat_key = sims4.resources.get_resource_key(13998, sims4.resources.Types.INTERACTION)  # sim_Chat
-            chat_aff = affordance_mgr.get(chat_key)
-            if chat_aff is not None:
-                ctx = InteractionContext(target_inst, InteractionContext.SOURCE_SCRIPT, Priority.High)
-                target_inst.push_super_affordance(chat_aff, active_sim, ctx)
-                return {"ok": True, "message": "{} подходит ближе к вам.".format(target_inst.first_name)}
-            return {"ok": False, "message": "Не удалось запустить подход."}
-        except Exception:
+            try:
+                p = target_inst.position
+                a = active_sim.position
+                dist = round(math.hypot(float(p.x - a.x), float(p.z - a.z)), 1)
+            except Exception:
+                dist = 0.0
+
+            already_in_group = False
+            try:
+                if hasattr(active_sim, "is_in_group_with"):
+                    already_in_group = bool(active_sim.is_in_group_with(target_inst))
+                elif hasattr(active_sim, "get_groups_for_sim_gen"):
+                    for g in active_sim.get_groups_for_sim_gen():
+                        if target_inst in g:
+                            already_in_group = True
+                            break
+            except Exception:
+                already_in_group = False
+
+            if already_in_group and (not force or dist <= 3.5):
+                self._last_action_debug = {"action": "ensure_chat", "status": "already_in_group", "distance": dist}
+                return {"ok": True, "alreadyChatting": True, "distance": dist, "message": "{} уже общается с вами.".format(target_inst.first_name)}
+
+            if not force and self._find_active_chat_si(active_sim, target_inst) is not None:
+                self._last_action_debug = {"action": "ensure_chat", "status": "already_queued", "distance": dist}
+                return {"ok": True, "alreadyQueued": True, "distance": dist, "message": "{} уже идёт к вам.".format(target_inst.first_name)}
+
+            chat_aff = self._resolve_social_affordances().get("chat")
+            if chat_aff is None:
+                affordance_mgr = services.get_instance_manager(sims4.resources.Types.INTERACTION)
+                chat_key = sims4.resources.get_resource_key(13998, sims4.resources.Types.INTERACTION)
+                chat_aff = affordance_mgr.get(chat_key)
+
+            if chat_aff is None:
+                return {"ok": False, "message": "Не найдено взаимодействие sim_Chat."}
+
+            ctx = InteractionContext(
+                active_sim,
+                InteractionContext.SOURCE_SCRIPT_WITH_USER_INTENT,
+                Priority.High,
+                insert_strategy=QueueInsertStrategy.NEXT,
+            )
+            res = active_sim.push_super_affordance(chat_aff, target_inst, ctx)
+            pushed = bool(res)
+
+            if not pushed:
+                t_ctx = InteractionContext(
+                    target_inst,
+                    InteractionContext.SOURCE_SCRIPT,
+                    Priority.High,
+                    insert_strategy=QueueInsertStrategy.NEXT,
+                )
+                res2 = target_inst.push_super_affordance(chat_aff, active_sim, t_ctx)
+                pushed = bool(res2)
+
+            self._last_action_debug = {
+                "action": "ensure_chat",
+                "pushed": pushed,
+                "distance": dist,
+                "target": getattr(target_inst, "first_name", str(sim_id)),
+            }
+            return {
+                "ok": pushed,
+                "pushed": pushed,
+                "distance": dist,
+                "message": "{} подходит для разговора.".format(target_inst.first_name) if pushed else "Не удалось подозвать персонажа.",
+            }
+        except Exception as exc:
+            self._last_action_debug = {"action": "ensure_chat", "error": str(exc)}
             return {"ok": False, "message": "Действие недоступно в текущей сцене."}
 
+    def bring_sim_closer(self, sim_id):
+        """Pushes a friendly chat/approach interaction so both Sims walk together and stay in conversation."""
+        return self.ensure_sims_chatting(sim_id, force=True)
+
     def execute_sim_action(self, sim_id, action_name):
-        """Executes a real in-game Sims 4 social animation/interaction chosen by AI."""
+        """Executes a real in-game Sims 4 social mixer/super interaction chosen by AI via AffordanceObjectPair."""
         if not action_name or action_name == "none":
-            return {"ok": True, "executed": False}
+            return self.ensure_sims_chatting(sim_id, force=False)
         if not IN_TS4:
             return {"ok": True, "executed": True, "action": action_name, "demo": True}
+        if action_name == "come_closer":
+            return self.ensure_sims_chatting(sim_id, force=True)
         try:
             import sims4.resources
-            from interactions.context import InteractionContext
+            from interactions.aop import AffordanceObjectPair
+            from interactions.base.super_interaction import SuperInteraction
+            from interactions.context import InteractionContext, QueueInsertStrategy
             from interactions.priority import Priority
 
             client = services.client_manager().get_first_client()
             if client is None or client.active_sim is None:
                 return {"ok": False}
             active_sim = client.active_sim
-            target_inst = None
-            for inst in services.sim_info_manager().instanced_sims_gen():
-                if str(inst.sim_id) == str(sim_id):
-                    target_inst = inst
-                    break
+            target_inst = self._find_sim_instance(sim_id)
             if target_inst is None:
-                return {"ok": False}
+                return {"ok": False, "left": True}
 
-            # Map AI action -> known TS4 Base Game social affordance IDs (with sim_Chat 13998 safe fallback)
-            action_ids = {
-                "hug":        [26177, 13998],  # Hug / Chat
-                "flirt":      [25695, 13998],  # Flirt / Chat
-                "joke":       [26155, 13998],  # Tell Joke / Chat
-                "argue":      [26018, 13998],  # Argue / Chat
-                "compliment": [26149, 13998],  # Compliment / Chat
-                "come_closer":[13998],
+            resolved = self._resolve_social_affordances()
+            chat_aff = resolved.get("chat")
+            if chat_aff is None:
+                affordance_mgr = services.get_instance_manager(sims4.resources.Types.INTERACTION)
+                chat_aff = affordance_mgr.get(sims4.resources.get_resource_key(13998, sims4.resources.Types.INTERACTION))
+
+            cands = resolved.get(action_name, [])
+            last_err = ""
+
+            for aff in cands:
+                aff_name = getattr(aff, "__name__", str(aff))
+                for actor, recipient in ((active_sim, target_inst), (target_inst, active_sim)):
+                    try:
+                        ctx = InteractionContext(
+                            actor,
+                            InteractionContext.SOURCE_SCRIPT_WITH_USER_INTENT,
+                            Priority.High,
+                            insert_strategy=QueueInsertStrategy.NEXT,
+                        )
+                        if issubclass(aff, SuperInteraction):
+                            res = actor.push_super_affordance(aff, recipient, ctx)
+                        else:
+                            source_si = self._find_active_chat_si(actor, recipient)
+                            aop = AffordanceObjectPair(aff, recipient, chat_aff, source_si)
+                            res = aop.test_and_execute(ctx)
+                            if not bool(res):
+                                res = aop.execute(ctx)
+                        if bool(res):
+                            self._last_action_debug = {
+                                "action": action_name,
+                                "affordance": aff_name,
+                                "actor": getattr(actor, "first_name", ""),
+                                "ok": True,
+                            }
+                            return {"ok": True, "executed": True, "action": action_name, "affordanceName": aff_name}
+                    except Exception as exc:
+                        last_err = str(exc)
+
+            # Fallback: at minimum ensure both Sims are chatting face-to-face
+            chat_res = self.ensure_sims_chatting(sim_id, force=True)
+            self._last_action_debug = {
+                "action": action_name,
+                "fallbackChat": bool(chat_res.get("ok")),
+                "candidatesTried": len(cands),
+                "error": last_err,
             }
-            affordance_mgr = services.get_instance_manager(sims4.resources.Types.INTERACTION)
-            for aid in action_ids.get(action_name, [13998]):
-                key = sims4.resources.get_resource_key(aid, sims4.resources.Types.INTERACTION)
-                aff = affordance_mgr.get(key)
-                if aff is not None:
-                    ctx = InteractionContext(target_inst, InteractionContext.SOURCE_SCRIPT, Priority.High)
-                    target_inst.push_super_affordance(aff, active_sim, ctx)
-                    return {"ok": True, "executed": True, "action": action_name, "affordanceId": aid}
-            return {"ok": False}
-        except Exception:
+            return {"ok": bool(chat_res.get("ok")), "executed": False, "fallback": "sim_Chat", "action": action_name}
+        except Exception as exc:
+            self._last_action_debug = {"action": action_name, "error": str(exc)}
             return {"ok": False}
 
     def apply_emotion_buff(self, sim_id, emotion):

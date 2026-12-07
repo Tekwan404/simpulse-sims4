@@ -33,12 +33,16 @@ window.SimPulseWorldUI = (function () {
         </div>`;
     }
 
+    const liveSim = (app.state.game.contacts || []).find(c => c.id === sim.id) || sim;
+    const distLabel = (typeof liveSim.distance === 'number') ? `${liveSim.distance.toFixed(1)} м` : '';
+
     return `
       <div class="sim-radial-stage" style="left:${xPct}%;top:${yPct}%;">
         <div class="sim-radial-hub hit-target">
-          <div class="avatar" style="width:52px;height:52px;">${I.avatarSvg(sim.name, sim.accent, sim.id)}</div>
+          <div class="avatar" style="width:48px;height:48px;">${I.avatarSvg(sim.name, sim.accent, sim.id)}</div>
           <div class="sim-radial-name">${esc(sim.firstName || sim.name)}</div>
-          <button class="sim-radial-close" data-act="sim-menu-close" title="Закрыть">✕</button>
+          ${distLabel ? `<div style="font-size:9px;color:rgba(190,220,255,0.8);line-height:1;">${esc(distLabel)}</div>` : ''}
+          <button class="sim-radial-close hit-target" data-act="sim-menu-close" title="Закрыть">✕</button>
         </div>
         <button class="sim-petal primary hit-target" style="left:50%;top:11%;" data-act="sim-act-say">💬 Сказать</button>
         <button class="sim-petal hit-target" style="left:82%;top:27%;" data-act="sim-act-group">👥 Группа</button>
@@ -72,7 +76,7 @@ window.SimPulseWorldUI = (function () {
             const on = picked.includes(c.id);
             return `
               <button class="card card-click" style="width:calc(50% - 5px);display:flex;align-items:center;gap:8px;border-color:${on ? '#5b9bff' : 'rgba(255,255,255,0.12)'};background:${on ? 'rgba(91,155,255,0.2)' : 'rgba(255,255,255,0.06)'};" data-act="say-toggle-target" data-sim="${esc(c.id)}">
-                <div class="avatar sm">${I.avatarSvg(c.name, c.accent)}</div>
+                <div class="avatar sm">${I.avatarSvg(c.name, c.accent, c.id)}</div>
                 <div style="text-align:left;min-width:0;flex:1;">
                   <div class="row-title">${esc(c.firstName || c.name)}</div>
                   <div class="row-sub">${on ? '✓ Выбран(а)' : 'Нажмите'}</div>
@@ -161,7 +165,7 @@ window.SimPulseWorldUI = (function () {
       const shownText = (b._typedText !== undefined) ? b._typedText : b.text;
 
       return `
-        <div class="speech-bubble hit-target" data-emotion="${esc(b.emotion || 'happy')}" style="left:${leftPct}%;top:${topPct}%;opacity:${opacity};">
+        <div class="speech-bubble hit-target" data-bubble-id="${esc(b.id)}" data-emotion="${esc(b.emotion || 'happy')}" style="left:${leftPct}%;top:${topPct}%;opacity:${opacity};">
           ${floatDelta}
           <div class="bubble-speaker-pill">${esc(b.simName)}${actTag}${fTag}${rTag}</div>
           <div class="bubble-body">
@@ -242,7 +246,7 @@ window.SimPulseWorldUI = (function () {
       const thoughts = [
         { id: 't1', title: 'Настроение: ' + (sim.mood || 'Обычное'), preview: 'Спокойный ритм дня и приятное ожидание новых разговоров.', detail: 'Персонаж чувствует себя уверенно на текущем участке и готов к общению как по телефону, так и лично.' },
         { id: 't2', title: 'Недавний контекст участка', preview: 'Запоминает последние реплики и атмосферу вокруг.', detail: 'Все реальные переписки в телефоне и реплики через «Сказать» автоматически связываются с общим дневником.' },
-        { id: 't3', title: 'Сюжетный момент · Готов к просмотру', preview: 'Доступна карточка события с коротким выбором (Демо).', detail: 'Нажмите кнопку ниже, чтобы открыть экран демонстрационного выбора.', isStory: true },
+        { id: 't3', title: 'Сюжетный момент · Готов к просмотру', preview: 'Доступна карточка сюжетного выбора от AI.', detail: 'Нажмите кнопку ниже, чтобы открыть интерактивную сюжетную сцену.', isStory: true },
       ];
       if (pm.selectedThought) {
         const th = thoughts.find(x => x.id === pm.selectedThought) || thoughts[0];

@@ -25,8 +25,9 @@ window.SimPulseBridge = (function () {
     return res.json();
   }
 
-  // Send visible interactive bounding rects to C# host for click-through WS_EX_TRANSPARENT
+  // Send visible interactive bounding rects to C# host for SetWindowRgn hit-testing
   let _rectRaf = null;
+  let _lastRectsPayload = null;
   function syncHitRects() {
     if (!hasHost) return;
     if (_rectRaf) return;
@@ -47,10 +48,13 @@ window.SimPulseBridge = (function () {
         let padL = 2, padT = 2, padR = 2, padB = 2;
         if (el.classList.contains('sim-radial-hub') || el.classList.contains('hud-settings-btn')) {
           shape = 'E';
-          padL = padT = padR = padB = 1;
+          padL = padT = padR = padB = 3;
+        } else if (el.classList.contains('sim-radial-close')) {
+          shape = 'E';
+          padL = padT = padR = padB = 2;
         } else if (el.classList.contains('sim-petal')) {
           shape = 'P';
-          padL = padT = padR = padB = 1;
+          padL = padT = padR = padB = 3;
         } else if (el.classList.contains('modal-backdrop')) {
           shape = 'F';
           padL = padT = padR = padB = 0;
@@ -61,18 +65,24 @@ window.SimPulseBridge = (function () {
           shape = 'R';
           padL = padT = padR = padB = 4;
         }
-        const l = Math.max(0, Math.floor((r.left - padL) * dpr));
-        const t = Math.max(0, Math.floor((r.top - padT) * dpr));
-        const ri = Math.ceil((r.right + padR) * dpr);
-        const b = Math.ceil((r.bottom + padB) * dpr);
+        const l = Math.max(0, Math.floor(((r.left - padL) * dpr) / 2) * 2);
+        const t = Math.max(0, Math.floor(((r.top - padT) * dpr) / 2) * 2);
+        const ri = Math.ceil(((r.right + padR) * dpr) / 2) * 2;
+        const b = Math.ceil(((r.bottom + padB) * dpr) / 2) * 2;
         parts.push(`${shape}:${l},${t},${ri},${b}`);
       }
-      postHost('RECTS:' + parts.join(';'));
+      const payload = parts.join(';');
+      if (payload !== _lastRectsPayload) {
+        _lastRectsPayload = payload;
+        postHost('RECTS:' + payload);
+      }
     });
   }
 
-  function setInputFocus() {
-    // Native WebView2 focus works cleanly with SetWindowRgn; do not hijack focus in a loop!
+  function setInputFocus(active) {
+    if (active === true) {
+      postHost('FOCUS_OVERLAY');
+    }
   }
 
   function refocusGame() {

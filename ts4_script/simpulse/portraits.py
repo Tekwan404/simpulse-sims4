@@ -4,7 +4,15 @@ import struct
 import time
 
 
-THUMB_TYPES = {0x56278554, 0x3C2A8647, 0x3BD45407}
+THUMB_PRIORITY = {
+    0x56278554: 6,  # Direct Sim portrait (CAS/large)
+    0x3BD45407: 5,  # Sim portrait (medium/small)
+    0xE18CAEE2: 4,  # Sim HUD/relationship portrait
+    0xE254AE6E: 3,  # Sim extra portrait
+    0x3C2A8647: 2,  # Household portrait
+    0x16CCF748: 1,  # Generic Sim/object thumbnail
+}
+THUMB_TYPES = set(THUMB_PRIORITY.keys())
 
 
 class PortraitCache(object):
@@ -12,7 +20,7 @@ class PortraitCache(object):
 
     def __init__(self, ts4_docs_dir=None):
         self.docs_dir = ts4_docs_dir or self._find_ts4_docs()
-        self._cache = {}        # str(inst_id) -> bytes (JPEG)
+        self._cache = {}        # str(inst_id) -> (priority, bytes)
         self._mtimes = {}
         self._last_scan = 0.0
 
@@ -78,10 +86,10 @@ class PortraitCache(object):
                     chunk = data[pos:pos + size]
                     if chunk[:3] == b"\xff\xd8\xff":
                         inst_id = str((ihi << 32) | ilo)
-                        # Prefer 0x56278554 (direct Sim portrait) or larger crisp JPEG
+                        prio = THUMB_PRIORITY.get(rtype, 0)
                         prev = self._cache.get(inst_id)
-                        if prev is None or rtype == 0x56278554 or len(chunk) > len(prev):
-                            self._cache[inst_id] = chunk
+                        if prev is None or prio > prev[0] or (prio == prev[0] and len(chunk) > len(prev[1])):
+                            self._cache[inst_id] = (prio, chunk)
             self._mtimes[pkg_path] = mt
         except Exception:
             pass
@@ -98,4 +106,5 @@ class PortraitCache(object):
 
     def get_portrait_bytes(self, sim_id):
         self.refresh_if_needed()
-        return self._cache.get(str(sim_id))
+        entry = self._cache.get(str(sim_id))
+        return entry[1] if entry is not None else None

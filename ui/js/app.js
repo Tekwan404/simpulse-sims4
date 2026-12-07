@@ -75,6 +75,7 @@
       backendConfig: null,
       backendUsage: null,
       backendTestMsg: '',
+      _refreshing: false,
     },
 
     getTotalUnread() {
@@ -454,6 +455,68 @@
       B.syncHitRects();
     },
 
+    updateBubblePositions() {
+      const bubbles = this.ui.bubbles || [];
+      if (!bubbles.length) return;
+      const contacts = this.state.game.contacts || [];
+      let moved = false;
+      bubbles.forEach((b, idx) => {
+        const node = document.querySelector(`.speech-bubble[data-bubble-id="${b.id}"]`);
+        if (!node) return;
+        const sim = contacts.find(c => c.id === b.simId);
+        let leftPct = sim ? (sim.screenX || 0.5) * 100 : 50;
+        let topPct = sim ? (sim.screenY || 0.36) * 100 : 36;
+        if (bubbles.length > 1) {
+          leftPct += (idx === 0 ? -13 : 13);
+          topPct += (idx === 0 ? 0 : 4);
+        }
+        leftPct = Math.max(16, Math.min(84, leftPct));
+        topPct = Math.max(18, Math.min(68, topPct));
+        const prevL = parseFloat(node.style.left || '50');
+        const prevT = parseFloat(node.style.top || '36');
+        if (Math.abs(leftPct - prevL) >= 2.0 || Math.abs(topPct - prevT) >= 2.0) {
+          node.style.left = leftPct + '%';
+          node.style.top = topPct + '%';
+          moved = true;
+        }
+      });
+      if (moved) B.syncHitRects();
+    },
+
+    checkDepartedDialogueTargets() {
+      const contacts = this.state.game.contacts || [];
+      if (!contacts.length) return;
+
+      if (this.ui.simMenuTarget) {
+        const cur = contacts.find(c => c.id === this.ui.simMenuTarget.id);
+        if (cur && (!cur.onLot || (typeof cur.distance === 'number' && cur.distance > 16))) {
+          const leftName = cur.name || this.ui.simMenuTarget.name;
+          this.ui.simMenuTarget = null;
+          this.renderSimMenu();
+          this.showToast('Разговор завершён', `${leftName} отошёл(ла) слишком далеко.`);
+        }
+      }
+
+      if (this.ui.bubbles.length) {
+        let departedName = null;
+        const kept = this.ui.bubbles.filter(b => {
+          const cur = contacts.find(c => c.id === b.simId);
+          if (cur && (!cur.onLot || (typeof cur.distance === 'number' && cur.distance > 16))) {
+            departedName = cur.name || b.simName;
+            return false;
+          }
+          return true;
+        });
+        if (kept.length !== this.ui.bubbles.length) {
+          this.ui.bubbles = kept;
+          this.renderBubbles();
+          if (departedName) {
+            this.showToast('Разговор завершён', `${departedName} ушёл(ла) — разговор на участке завершён.`);
+          }
+        }
+      }
+    },
+
     renderToast() {
       const el = document.getElementById('top-toast-layer');
       if (!this.ui.toast) {
@@ -474,6 +537,8 @@
 
     // ==================== ACTIONS ====================
     async refreshState() {
+      if (this.ui._refreshing) return;
+      this.ui._refreshing = true;
       try {
         const data = await B.apiGet('/api/state');
         this.state.game = data.game || this.state.game;
@@ -503,6 +568,9 @@
         this.applySettingsToDOM();
         this.renderHud();
 
+        const activeTag = (document.activeElement && document.activeElement.tagName) || '';
+        const isTyping = (activeTag === 'INPUT' || activeTag === 'TEXTAREA');
+
         // Process pending game events (e.g., native phone click, Sim pie menu, autonomous SMS/bubbles, calls)
         if (data.events && data.events.length) {
           for (const ev of data.events) {
@@ -520,32 +588,41 @@
               S.msgRecv();
               this.showIsland('📩 ' + ev.payload.senderName, { duration: 3400 });
               this.showToast('Новое сообщение · ' + ev.payload.senderName, ev.payload.text);
-              if (this.ui.phoneOpen) this.renderPhone();
+              if (this.ui.phoneOpen && !isTyping) this.renderPhone();
             } else if (ev.type === 'autonomous_bubble' && ev.payload && ev.payload.bubble) {
               const b = ev.payload.bubble;
-              this.ui.bubbles.push(b);
-              this.renderBubbles();
-              this.animateBubblesTypewriter([b]);
-              if (this.state.settings.topNotifications) {
-                this.showToast(b.simName, b.text);
-              }
-              const dur = (this.state.settings.bubbleDuration || 7) * 1000;
-              setTimeout(() => {
-                this.ui.bubbles = this.ui.bubbles.filter(x => x.id !== b.id);
+              if (this.ui.simMenuTarget || this.ui.sayModal) {
+                if (this.state.settings.topNotifications) this.showToast(b.simName, b.text);
+              } else {
+                this.ui.bubbles.push(b);
                 this.renderBubbles();
-              }, dur);
+                this.animateBubblesTypewriter([b]);
+                if (this.state.settings.topNotifications) {
+                  this.showToast(b.simName, b.text);
+                }
+                const dur = (this.state.settings.bubbleDuration || 7) * 1000;
+                setTimeout(() => {
+                  this.ui.bubbles = this.ui.bubbles.filter(x => x.id !== b.id);
+                  this.renderBubbles();
+                }, dur);
+              }
             } else if (ev.type === 'toast' && ev.payload) {
               this.showToast(ev.payload.title || 'SimPulse', ev.payload.body || '');
             }
           }
         }
-        // Keep bubbles smoothly anchored ONLY when no text input is focused
-        const activeTag = (document.activeElement && document.activeElement.tagName) || '';
-        if (this.ui.bubbles.length && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
-          this.renderBubbles();
+
+        // End on-lot dialogue if target Sim walked far away or left the lot
+        this.checkDepartedDialogueTargets();
+
+        // Update bubble coordinates in-place (NEVER destroy/recreate DOM on poll!)
+        if (this.ui.bubbles.length && !isTyping) {
+          this.updateBubblePositions();
         }
       } catch (e) {
         // Standalone fallback if HTTP server is not running
+      } finally {
+        this.ui._refreshing = false;
       }
     },
 
@@ -583,8 +660,12 @@
     async openSayModal(targets, step) {
       this.ui.simMenuTarget = null;
       this.renderSimMenu();
+      this.ui.bubbles = [];
+      this.renderBubbles();
       this.ui.sayModal = { targets: targets || [], step: step || 'editor', text: '' };
       this.renderSayModal();
+      // Start in-game social chat immediately so Sims approach & face each other
+      try { B.apiPost('/api/lot/start_chat', { targets: targets || [] }); } catch (e) {}
       try { await B.apiPost('/api/game/pause', {}); } catch (e) {}
     },
 
@@ -610,7 +691,13 @@
       await this.closeSayModal(false);
       try {
         const res = await B.apiPost('/api/lot/say', { targets, text, topic, tone });
-        if (res && res.bubbles) {
+        if (res && res.ended) {
+          this.ui.bubbles = [];
+          this.renderBubbles();
+          this.showToast('Разговор завершён', res.error || 'Персонаж ушёл с участка.');
+        } else if (res && res.ok === false && res.error) {
+          this.showToast('SimPulse', res.error);
+        } else if (res && res.bubbles) {
           this.ui.bubbles = res.bubbles;
           this.renderBubbles();
           this.animateBubblesTypewriter(res.bubbles);
@@ -1270,7 +1357,8 @@
           const m = Math.floor(app.ui.activeCall.sec / 60);
           const s = app.ui.activeCall.sec % 60;
           app.ui.activeCall.timerStr = `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
-          app.renderIncomingCall();
+          const tEl = document.getElementById('call-timer-text');
+          if (tEl) tEl.textContent = app.ui.activeCall.timerStr;
         }, 1000);
         app.showIsland('📞 ' + (caller ? caller.name : 'Звонок'), { eq: true, sticky: true });
         if (app.state.settings.voiceEnabled) {
@@ -1319,6 +1407,8 @@
         if (first) {
           app.ui.settingsOpen = false;
           app.renderSettingsPanel();
+          app.ui.bubbles = [];
+          app.renderBubbles();
           app.ui.simMenuTarget = first;
           app.ui.simMenuPreview = null;
           app.renderSimMenu();
@@ -1708,12 +1798,17 @@
     }
   });
 
-  // Init + responsive polling (450ms for instant native-phone click response)
+  // Init + responsive polling (600ms, guarded against overlap; event-driven hit-rects)
   app.applySettingsToDOM();
   app.updateViewportScale();
   app.refreshState();
-  setInterval(() => app.refreshState(), 450);
-  setInterval(() => B.syncHitRects(), 500);
+  setInterval(() => app.refreshState(), 600);
+  setInterval(() => {
+    const activeTag = (document.activeElement && document.activeElement.tagName) || '';
+    if (activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
+      B.syncHitRects();
+    }
+  }, 2500);
   setInterval(() => {
     let changed = false;
     for (const t of (app.state.timers || [])) {

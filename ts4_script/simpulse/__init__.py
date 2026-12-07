@@ -3,6 +3,7 @@ import atexit
 import os
 import queue
 import threading
+import time
 
 from simpulse.state import SimPulseStore
 from simpulse.game_bridge import GameBridge
@@ -133,6 +134,7 @@ class SimPulseRuntime(object):
         self._alarm_handle = None
         self._server = None
         self._started = False
+        self._last_snap_ts = 0.0
 
     def run_on_main_thread(self, fn):
         if not IN_TS4:
@@ -160,7 +162,10 @@ class SimPulseRuntime(object):
                 except queue.Empty:
                     break
                 job()
-            self.bridge.refresh_snapshot()
+            now = time.time()
+            if now - self._last_snap_ts >= 0.5:
+                self._last_snap_ts = now
+                self.bridge.refresh_snapshot()
             self.autonomy.maybe_tick()
         except Exception:
             pass

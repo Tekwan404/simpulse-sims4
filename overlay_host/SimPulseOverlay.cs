@@ -36,12 +36,18 @@ namespace SimPulseOverlay
         private bool _webViewReady = false;
         private bool _shuttingDown = false;
         private bool _escapeWasDown = false;
+        private int _hideMissCount = 0;
+        private readonly Dictionary<uint, string> _pidNameCache = new Dictionary<uint, string>();
+        private readonly uint _myPid;
 
         // Win32 Constants
         private const int WS_EX_TOOLWINDOW = 0x00000080;
         private const int RGN_OR = 2;
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_SHOWWINDOW = 0x0040;
+        private const uint GA_ROOT = 2;
+        private const uint GA_ROOTOWNER = 3;
+        private const uint GW_OWNER = 4;
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -120,6 +126,15 @@ namespace SimPulseOverlay
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [DllImport("user32.dll")]
@@ -134,6 +149,7 @@ namespace SimPulseOverlay
             _targetPid = targetPid;
             _userDataDir = userDataDir;
             _standalone = standalone;
+            _myPid = (uint)Process.GetCurrentProcess().Id;
 
             this.Text = "SimPulse Overlay";
             this.FormBorderStyle = FormBorderStyle.None;
@@ -214,8 +230,8 @@ namespace SimPulseOverlay
 
                 if (!_standalone)
                 {
-                    // Lightweight 100ms sync timer (zero cursor polling, zero WS_EX_TRANSPARENT toggling!)
-                    _syncTimer = new System.Windows.Forms.Timer { Interval = 100 };
+                    // Lightweight 150ms sync timer (zero cursor polling, zero WS_EX_TRANSPARENT toggling!)
+                    _syncTimer = new System.Windows.Forms.Timer { Interval = 150 };
                     _syncTimer.Tick += SyncTimer_Tick;
                     _syncTimer.Start();
                 }
@@ -238,7 +254,7 @@ namespace SimPulseOverlay
 
         private void ApplyWindowRegion(string body)
         {
-            if (_standalone) return;
+            if (_standalone || _shuttingDown || !this.IsHandleCreated) return;
             if (body == _lastRectsKey) return;
             _lastRectsKey = body;
 
@@ -309,6 +325,14 @@ namespace SimPulseOverlay
                 {
                     ApplyWindowRegion(msg.Substring(6));
                 }
+                else if (msg == "FOCUS_OVERLAY")
+                {
+                    if (!_standalone && _overlayVisible && this.IsHandleCreated)
+                    {
+                        SetForegroundWindow(this.Handle);
+                        _webView.Focus();
+                    }
+                }
                 else if (msg == "REFOCUS_GAME")
                 {
                     if (!_standalone && _targetHwnd != IntPtr.Zero && IsWindow(_targetHwnd))
@@ -371,6 +395,49 @@ namespace SimPulseOverlay
             return found;
         }
 
+        private string GetProcessNameCached(uint pid)
+        {
+            if (pid == 0) return "";
+            string cached;
+            if (_pidNameCache.TryGetValue(pid, out cached)) return cached;
+            if (_pidNameCache.Count > 128) _pidNameCache.Clear();
+            string name = "";
+            try
+            {
+                using (Process p = Process.GetProcessById((int)pid))
+                {
+                    name = p.ProcessName ?? "";
+                }
+            }
+            catch { }
+            _pidNameCache[pid] = name;
+            return name;
+        }
+
+        private bool IsRelatedForeground(IntPtr fg, uint ts4Pid)
+        {
+            if (fg == IntPtr.Zero) return true;
+            if (fg == _targetHwnd || fg == this.Handle) return true;
+
+            uint fgPid = 0;
+            GetWindowThreadProcessId(fg, out fgPid);
+            if (fgPid == _myPid || (ts4Pid != 0 && fgPid == ts4Pid)) return true;
+
+            if (this.IsHandleCreated)
+            {
+                if (IsChild(this.Handle, fg)) return true;
+                if (GetAncestor(fg, GA_ROOT) == this.Handle) return true;
+                if (GetAncestor(fg, GA_ROOTOWNER) == this.Handle) return true;
+                if (GetWindow(fg, GW_OWNER) == this.Handle) return true;
+            }
+
+            string pname = GetProcessNameCached(fgPid);
+            if (string.Equals(pname, "msedgewebview2", StringComparison.OrdinalIgnoreCase)) return true;
+            if (pname.StartsWith("ts4", StringComparison.OrdinalIgnoreCase)) return true;
+
+            return false;
+        }
+
         private void SyncTimer_Tick(object sender, EventArgs e)
         {
             if (_shuttingDown) return;
@@ -396,25 +463,40 @@ namespace SimPulseOverlay
 
             bool minimized = IsIconic(_targetHwnd) || !IsWindowVisible(_targetHwnd);
             IntPtr fg = GetForegroundWindow();
-            uint fgPid = 0;
-            if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fgPid);
-            uint myPid = (uint)Process.GetCurrentProcess().Id;
             uint ts4Pid = 0;
             GetWindowThreadProcessId(_targetHwnd, out ts4Pid);
 
-            bool shouldShow = !minimized && (fg == _targetHwnd || fgPid == myPid || fgPid == ts4Pid);
-
-            if (shouldShow && !_overlayVisible)
+            if (minimized)
             {
-                this.Show();
-                SetWindowPos(this.Handle, HWND_TOPMOST, this.Left, this.Top, this.Width, this.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                _overlayVisible = true;
-            }
-            else if (!shouldShow && _overlayVisible)
-            {
-                this.Hide();
-                _overlayVisible = false;
+                _hideMissCount = 10;
+                if (_overlayVisible)
+                {
+                    this.Hide();
+                    _overlayVisible = false;
+                }
                 return;
+            }
+
+            bool related = IsRelatedForeground(fg, ts4Pid);
+            if (related)
+            {
+                _hideMissCount = 0;
+                if (!_overlayVisible)
+                {
+                    this.Show();
+                    SetWindowPos(this.Handle, HWND_TOPMOST, this.Left, this.Top, this.Width, this.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    _overlayVisible = true;
+                }
+            }
+            else
+            {
+                _hideMissCount++;
+                if (_hideMissCount >= 4 && _overlayVisible)
+                {
+                    this.Hide();
+                    _overlayVisible = false;
+                    return;
+                }
             }
 
             if (!_overlayVisible) return;
@@ -441,15 +523,23 @@ namespace SimPulseOverlay
                 }
             }
 
-            bool escDown = (GetAsyncKeyState(0x1B) & 0x8000) != 0;
-            if (escDown && !_escapeWasDown)
+            // Only forward Escape when the game itself has focus (WebView2 already handles DOM Escape when focused)
+            if (fg == _targetHwnd)
             {
-                if (_webViewReady && _webView.CoreWebView2 != null)
+                bool escDown = (GetAsyncKeyState(0x1B) & 0x8000) != 0;
+                if (escDown && !_escapeWasDown)
                 {
-                    try { _webView.CoreWebView2.PostWebMessageAsString("KEY:Escape"); } catch { }
+                    if (_webViewReady && _webView.CoreWebView2 != null)
+                    {
+                        try { _webView.CoreWebView2.PostWebMessageAsString("KEY:Escape"); } catch { }
+                    }
                 }
+                _escapeWasDown = escDown;
             }
-            _escapeWasDown = escDown;
+            else
+            {
+                _escapeWasDown = false;
+            }
         }
 
         private void CaptureGamePhoto(string fileName)

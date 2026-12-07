@@ -884,7 +884,7 @@ window.SimPulsePhoneApps = (function () {
       const msgs = activeCall.lines || [];
       return `
         <div style="width:100%;text-align:center;">
-          <div class="live-pill" style="margin-bottom:8px;">● Идёт разговор · ${esc(activeCall.timerStr || '00:01')}</div>
+          <div class="live-pill" style="margin-bottom:8px;">● Идёт разговор · <span id="call-timer-text">${esc(activeCall.timerStr || '00:01')}</span></div>
           <div class="avatar lg" style="margin:0 auto 8px;border:2px solid #3ddc97;">${I.avatarSvg(c.name, c.accent, c.id)}</div>
           <div style="font-size:16px;font-weight:700;">${esc(c.name)}</div>
         </div>
