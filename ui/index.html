@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SimPulse Overlay</title>
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body data-anim="on" data-bubble-size="medium" data-theme="midnight" data-case="titanium">
+  <div id="overlay-root">
+    <!-- Top notification banner -->
+    <div id="top-toast-layer"></div>
+
+    <!-- Speech bubbles layer (anchored to Sims) -->
+    <div id="bubbles-layer"></div>
+
+    <!-- Compact Sim radial/action menu -->
+    <div id="sim-menu-layer"></div>
+
+    <!-- Bottom-left HUD Phone Button -->
+    <button id="hud-phone-btn" class="hud-btn hud-phone-btn hit-target" title="Открыть телефон SimPulse" aria-label="Открыть телефон SimPulse">
+      <span class="hud-btn-icon" id="hud-phone-icon"></span>
+      <span class="hud-badge hidden" id="hud-phone-badge">1</span>
+    </button>
+
+    <!-- Bottom-right HUD Mod Settings Button -->
+    <button id="hud-settings-btn" class="hud-btn hud-settings-btn hit-target" title="Настройки SimPulse" aria-label="Настройки SimPulse">
+      <span class="hud-btn-icon" id="hud-settings-icon"></span>
+    </button>
+
+    <!-- iPhone Shell Layer (opens above bottom-left HUD button) -->
+    <div id="phone-anchor" class="phone-anchor closed">
+      <div id="phone-shell" class="phone-shell hit-target">
+        <!-- Hardware side buttons -->
+        <div class="hw-btn hw-mute"></div>
+        <div class="hw-btn hw-vol-up"></div>
+        <div class="hw-btn hw-vol-down"></div>
+        <div class="hw-btn hw-power"></div>
+
+        <!-- Metallic bezel & screen -->
+        <div class="phone-bezel">
+          <div class="phone-screen" id="phone-screen">
+            <!-- Layer 1: Twilight City Wallpaper -->
+            <div class="phone-wallpaper" id="phone-wallpaper"></div>
+
+            <!-- Layer 2: Dynamic Island Camera Capsule -->
+            <div class="dynamic-island" id="dynamic-island">
+              <div class="island-speaker"></div>
+              <div class="island-lens"></div>
+            </div>
+
+            <!-- Layer 3: App / Lock / Home UI Content -->
+            <div class="phone-content" id="phone-content"></div>
+
+            <!-- Layer 4: Nested Bottom Sheet inside phone -->
+            <div class="phone-sheet-backdrop hidden" id="phone-sheet-backdrop"></div>
+            <div class="phone-sheet hidden" id="phone-sheet"></div>
+
+            <!-- Layer 5: Incoming Call Overlay inside phone -->
+            <div class="phone-call-overlay hidden" id="phone-call-overlay"></div>
+
+            <!-- Layer 6: White Home Gesture Bar -->
+            <button class="home-indicator" id="phone-home-bar" title="На домашний экран" aria-label="На домашний экран">
+              <span></span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom-right Mod Settings Panel -->
+    <div id="settings-panel-anchor" class="settings-panel-anchor closed">
+      <div id="settings-panel" class="settings-panel hit-target"></div>
+    </div>
+
+    <!-- Centered Say Modal ("Сказать") -->
+    <div id="say-modal-backdrop" class="modal-backdrop hidden hit-target">
+      <div id="say-modal" class="say-modal hit-target"></div>
+    </div>
+
+    <!-- Centered Profile, Relationships & Memory Window -->
+    <div id="profile-modal-backdrop" class="modal-backdrop hidden hit-target">
+      <div id="profile-modal" class="profile-modal hit-target"></div>
+    </div>
+  </div>
+
+  <script src="js/sounds.js"></script>
+  <script src="js/icons.js"></script>
+  <script src="js/bridge.js"></script>
+  <script src="js/phone_apps.js"></script>
+  <script src="js/world_ui.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

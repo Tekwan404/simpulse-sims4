@@ -1,0 +1,72 @@
+# -*- coding: utf-8 -*-
+import os
+import shutil
+import subprocess
+
+
+class BackendLauncher(object):
+    """Automatically starts & stops the local SimPulse Node.js backend alongside The Sims 4."""
+
+    def __init__(self, port=41938):
+        self.port = port
+        self._proc = None
+
+    def _find_node(self):
+        candidates = [
+            os.path.join(os.path.expanduser("~"), ".cache", "codex-runtimes", "codex-primary-runtime", "dependencies", "node", "bin", "node.exe"),
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Program Files (x86)\nodejs\node.exe",
+            shutil.which("node") or "",
+        ]
+        for c in candidates:
+            if c and os.path.isfile(c):
+                return c
+        return None
+
+    def _find_server_js(self):
+        candidates = [
+            os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "scratch", "simpulse", "backend", "src", "server.js"),
+            os.path.join(os.path.expanduser("~"), "OneDrive", "Документы", "Electronic Arts", "The Sims 4", "Mods", "SimPulse", "backend", "src", "server.js"),
+            os.path.join(os.path.expanduser("~"), "Documents", "Electronic Arts", "The Sims 4", "Mods", "SimPulse", "backend", "src", "server.js"),
+        ]
+        for c in candidates:
+            if os.path.isfile(c):
+                return c
+        return None
+
+    def ensure_running(self, backend_client):
+        try:
+            if backend_client is not None:
+                url = getattr(backend_client, "base_url", "")
+                if "127.0.0.1" not in url and "localhost" not in url:
+                    return False  # Remote server configured; do not start local
+                h = backend_client.health()
+                if h.get("connected"):
+                    return True
+            if self._proc is not None and self._proc.poll() is None:
+                return True
+            node_exe = self._find_node()
+            server_js = self._find_server_js()
+            if not node_exe or not server_js:
+                return False
+            env = dict(os.environ)
+            env["SIMPULSE_PORT"] = str(self.port)
+            creation_flags = 0x08000000  # CREATE_NO_WINDOW
+            self._proc = subprocess.Popen(
+                [node_exe, server_js],
+                cwd=os.path.dirname(os.path.dirname(server_js)),
+                env=env,
+                creationflags=creation_flags,
+            )
+            return True
+        except Exception:
+            return False
+
+    def stop(self):
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None:
+                    self._proc.terminate()
+            except Exception:
+                pass
+            self._proc = None

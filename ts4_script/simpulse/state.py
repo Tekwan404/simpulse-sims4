@@ -1,0 +1,681 @@
+# -*- coding: utf-8 -*-
+import json
+import os
+import random
+import threading
+import time
+import uuid
+
+
+def _default_data_dir():
+    try:
+        docs = os.path.join(os.path.expanduser("~"), "OneDrive", "Документы", "Electronic Arts", "The Sims 4")
+        if not os.path.isdir(docs):
+            docs = os.path.join(os.path.expanduser("~"), "Documents", "Electronic Arts", "The Sims 4")
+        data_dir = os.path.join(docs, "SimPulseData")
+        os.makedirs(data_dir, exist_ok=True)
+        return data_dir
+    except Exception:
+        fallback = os.path.join(os.path.expanduser("~"), ".simpulse_data")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+
+DEFAULT_SETTINGS = {
+    "animations": True,
+    "bubbleSize": "medium",       # small | medium | large
+    "bubbleDuration": 7,          # seconds
+    "textSpeed": 1.0,             # 0.5 .. 2.0
+    "bubbleOpacity": 0.94,        # 0.6 .. 1.0
+    "topNotifications": True,
+    "autoReplies": True,
+    "autoReplyFreq": "normal",    # low | normal | high
+    "replyHints": True,
+    "groupTalks": True,
+    "phoneTheme": "midnight",     # midnight | aurora | sunset | slate
+    "phoneCase": "titanium",      # titanium | obsidian | sage | cobalt
+    "soundEnabled": True,
+    "ringtone": "Сумеречный перезвон",
+    "msgTone": "Мягкий импульс",
+    "openMode": "hud_button",
+    "appNotifications": {
+        "messages": True,
+        "feed": True,
+        "bank": True,
+        "timers": True,
+        "rooms": False,
+    },
+    "voiceEnabled": False,
+    "voiceVolume": 75,
+    "selectedVoice": "Алиса · Тёплый альт",
+    "language": "ru",
+    "backendUrl": "http://127.0.0.1:41938",
+    "bankLiveMode": True,
+}
+
+
+class SimPulseStore(object):
+    def __init__(self, data_dir=None):
+        self.lock = threading.RLock()
+        self.data_dir = data_dir or _default_data_dir()
+        self.state_path = os.path.join(self.data_dir, "state.json")
+        self.data = self._load_or_init()
+        self.pending_events = []
+        self.active_bubbles = []
+
+    def _initial_data(self):
+        return {
+            "settings": dict(DEFAULT_SETTINGS),
+            "threads": {},
+            "diary": [
+                {
+                    "id": "demo-diary-1",
+                    "simIds": ["demo_elena"],
+                    "simNames": ["Елена Соколова"],
+                    "source": "phone",
+                    "text": "Заглянешь вечером на набережную? Погода сегодня отличная.",
+                    "replyText": "Обязательно! Возьму кофе по дороге и напишу, когда буду рядом.",
+                    "timestamp": int(time.time()) - 7200,
+                    "gameTime": "Вс 16:40",
+                    "lotName": "Виллоу Крик · Набережная",
+                    "mood": "Вдохновение",
+                    "isDemo": True,
+                },
+                {
+                    "id": "demo-diary-2",
+                    "simIds": ["demo_mark"],
+                    "simNames": ["Марк Громов"],
+                    "source": "lot",
+                    "text": "Мы обсудили ремонт террасы и договорились собраться в пятницу.",
+                    "replyText": "Отличная идея — как раз привезу новые фонари для двора.",
+                    "timestamp": int(time.time()) - 3600,
+                    "gameTime": "Вс 18:15",
+                    "lotName": "Домашний участок",
+                    "mood": "Счастье",
+                    "isDemo": True,
+                },
+            ],
+            "photos": [
+                {
+                    "id": "photo-demo-1",
+                    "title": "Сумерки у набережной",
+                    "mode": "photo",
+                    "lotName": "Виллоу Крик · Центральный парк",
+                    "dateLabel": "Сегодня · 19:20",
+                    "participants": ["Активный сим", "Елена Соколова"],
+                    "favorite": True,
+                    "inMemory": True,
+                    "palette": ["#162447", "#1f4068", "#e43f5a", "#f6c90e"],
+                    "caption": "Тёплый свет фонарей после дождя.",
+                    "isDemo": True,
+                },
+                {
+                    "id": "photo-demo-2",
+                    "title": "Кофе на веранде",
+                    "mode": "selfie",
+                    "lotName": "Домашний участок",
+                    "dateLabel": "Вчера · 10:05",
+                    "participants": ["Активный сим"],
+                    "favorite": False,
+                    "inMemory": False,
+                    "palette": ["#2b2e4a", "#e84545", "#903749", "#f8b500"],
+                    "caption": "Спокойное утро перед рабочим днём.",
+                    "isDemo": True,
+                },
+                {
+                    "id": "photo-demo-3",
+                    "title": "Вечерняя компания",
+                    "mode": "group",
+                    "lotName": "Оазис Спрингс · Бар",
+                    "dateLabel": "3 дня назад · 21:40",
+                    "participants": ["Активный сим", "Марк Громов", "Алиса Ветрова"],
+                    "favorite": True,
+                    "inMemory": True,
+                    "palette": ["#0f3460", "#533483", "#e94560", "#ffd369"],
+                    "caption": "Лучший вечер недели в баре.",
+                    "isDemo": True,
+                },
+            ],
+            "notes": {
+                "world": "Город живёт спокойным ритмом: соседи часто собираются у парка, а по вечерам в центре зажигаются тёплые гирлянды.",
+                "lot": "Уютный дом с просторной гостиной и террасой. Хорошее место для вечерних разговоров.",
+                "household": "Семья строит новые знакомства, развивает навыки и сохраняет важные моменты в дневнике SimPulse.",
+            },
+            "bios": {},
+            "rooms": [
+                {
+                    "id": "room-demo-1",
+                    "name": "Вечерний Виллоу Крик",
+                    "host": "Елена Соколова",
+                    "members": ["Елена Соколова", "Марк Громов"],
+                    "status": "Открыта · Демо",
+                    "topic": "Совместная прогулка и обсуждение планов",
+                }
+            ],
+            "timers": [
+                {
+                    "id": "timer-demo-1",
+                    "title": "Позвонить соседу",
+                    "minutes": 15,
+                    "remainingSec": 900,
+                    "active": True,
+                    "notifyText": "Пора проверить сообщения и ответить другу.",
+                }
+            ],
+            "socialPosts": [
+                {
+                    "id": "post-demo-1",
+                    "tab": "for_you",
+                    "author": "Елена Соколова",
+                    "handle": "@elena.willow",
+                    "time": "12 мин назад",
+                    "lot": "Виллоу Крик",
+                    "text": "В парке сегодня невероятный закат. Кто-нибудь хочет пересечься на чашку кофе?",
+                    "likes": 24,
+                    "liked": False,
+                    "comments": [
+                        {"author": "Марк Громов", "text": "Уже иду! Возьми столик у фонтана."},
+                    ],
+                    "hasImage": True,
+                    "palette": ["#1a2a6c", "#b21f1f", "#fdbb2d"],
+                    "isDemo": True,
+                },
+                {
+                    "id": "post-demo-2",
+                    "tab": "friends",
+                    "author": "Марк Громов",
+                    "handle": "@mark.builds",
+                    "time": "1 ч назад",
+                    "lot": "Домашний участок",
+                    "text": "Наконец-то закончил освещение на веранде. Вечером смотрится как открытка.",
+                    "likes": 18,
+                    "liked": True,
+                    "comments": [],
+                    "hasImage": False,
+                    "isDemo": True,
+                },
+                {
+                    "id": "post-demo-3",
+                    "tab": "other_worlds",
+                    "author": "Алиса Ветрова",
+                    "handle": "@alisa.sanmyshuno",
+                    "time": "3 ч назад",
+                    "lot": "Сан Мишуно · Рынок специй",
+                    "text": "На фестивале специй сегодня особенно шумно и вкусно. Рекомендую заглянуть!",
+                    "likes": 61,
+                    "liked": False,
+                    "comments": [
+                        {"author": "Елена Соколова", "text": "Сохраняю в планы на выходные!"},
+                    ],
+                    "hasImage": True,
+                    "palette": ["#0f2027", "#203a43", "#2c5364"],
+                    "isDemo": True,
+                },
+            ],
+            "bank": {
+                "balance": 14850,
+                "transactions": [
+                    {"id": "tx-1", "type": "in", "title": "Гонорар за проект", "person": "Студия Виллоу", "amount": 2400, "date": "Сегодня", "isDemo": True},
+                    {"id": "tx-2", "type": "out", "title": "Кофейня у парка", "person": "Бариста Ли", "amount": -85, "date": "Вчера", "isDemo": True},
+                    {"id": "tx-3", "type": "out", "title": "Перевод другу", "person": "Елена Соколова", "amount": -350, "date": "2 дня назад", "isDemo": True},
+                ],
+                "loans": [
+                    {"id": "loan-1", "title": "Ипотека · Уютный дом (Демо)", "remaining": 8200, "rate": "4.5%", "nextPayment": 420}
+                ],
+            },
+        }
+
+    def _load_or_init(self):
+        if os.path.isfile(self.state_path):
+            try:
+                with open(self.state_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                base = self._initial_data()
+                # Ensure all top-level keys exist
+                for k, v in base.items():
+                    if k not in loaded:
+                        loaded[k] = v
+                for k, v in DEFAULT_SETTINGS.items():
+                    if k not in loaded["settings"]:
+                        loaded["settings"][k] = v
+                return loaded
+            except Exception:
+                pass
+        return self._initial_data()
+
+    def save(self):
+        with self.lock:
+            try:
+                os.makedirs(self.data_dir, exist_ok=True)
+                tmp = self.state_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+                if os.path.exists(self.state_path):
+                    os.replace(tmp, self.state_path)
+                else:
+                    os.rename(tmp, self.state_path)
+            except Exception:
+                pass
+
+    def push_event(self, event_type, payload):
+        with self.lock:
+            self.pending_events.append({
+                "id": uuid.uuid4().hex[:10],
+                "type": event_type,
+                "payload": payload,
+                "ts": time.time(),
+            })
+            if len(self.pending_events) > 40:
+                self.pending_events = self.pending_events[-40:]
+
+    def pop_events(self):
+        with self.lock:
+            ev = list(self.pending_events)
+            self.pending_events = []
+            return ev
+
+    def update_settings(self, patch):
+        with self.lock:
+            for k, v in patch.items():
+                if k == "appNotifications" and isinstance(v, dict):
+                    self.data["settings"].setdefault("appNotifications", {}).update(v)
+                else:
+                    self.data["settings"][k] = v
+            self.save()
+            return dict(self.data["settings"])
+
+    def _generate_local_reply(self, sim_name, text, context="phone", mood=""):
+        low = (text or "").lower()
+        first = (sim_name or "Сим").split(" ")[0]
+        if any(w in low for w in ["привет", "здравств", "хай", "добрый"]):
+            opts = [
+                "Привет! Рад(а) тебя слышать. Как проходит твой день?",
+                "Привет! Только что вспоминал(а) о тебе — какие планы на сегодня?",
+                "Добрый день! У меня отличное настроение, рассказывай новости.",
+            ]
+        elif any(w in low for w in ["как дела", "как ты", "что нового"]):
+            opts = [
+                "Всё замечательно! Наслаждаюсь спокойной атмосферой и строю планы на вечер.",
+                "Потихоньку! Много дел, но на хороший разговор время всегда найдётся.",
+                "Лучше не бывает — особенно теперь, когда ты написал(а)!",
+            ]
+        elif any(w in low for w in ["кофе", "встрет", "приглаш", "гулят", "гости", "вечер"]):
+            opts = [
+                "Звучит здорово! Я с удовольствием присоединюсь, как только освобожусь.",
+                "Отличная идея! Давай пересечёмся поближе к вечеру.",
+                "Я только за! Напиши, когда будешь готов(а).",
+            ]
+        elif "?" in low:
+            opts = [
+                "Хороший вопрос! Мне кажется, стоит попробовать и посмотреть, что выйдет.",
+                "Если честно, я как раз об этом думал(а). А ты как считаешь?",
+                "Думаю, всё сложится удачно — главное не торопиться.",
+            ]
+        else:
+            if context == "lot":
+                opts = [
+                    "Полностью с тобой согласен(на)! Здесь и правда особая атмосфера.",
+                    "Любопытная мысль. Расскажи подробнее, мне очень интересно!",
+                    "Ха, точно подмечено! Хорошо, что мы заговорили об этом сейчас.",
+                    "Приятно это слышать. Давай ещё немного поболтаем!",
+                ]
+            else:
+                opts = [
+                    "Понял(а) тебя! Звучит очень интересно, обязательно обсудим при встрече.",
+                    "Спасибо, что написал(а)! Сохранил(а) себе в заметки, чтобы не забыть.",
+                    "Вот это новости! Напиши потом, чем всё закончится.",
+                    "Согласен(на) на все сто. Рад(а), что мы на связи!",
+                ]
+        return random.choice(opts)
+
+    def send_chat_message(self, thread_id, participants, title, is_group, text, active_sim_name, game_time, lot_name, invite_card=None, attachment=None, simulate_error=False, ai_reply=None, ai_replies=None):
+        with self.lock:
+            if simulate_error:
+                return {"ok": False, "error": "Тестовая ошибка отправки. Текст сохранён — нажмите «Повторить»."}
+
+            now = int(time.time())
+            th = self.data["threads"].get(thread_id)
+            if not th:
+                th = {
+                    "id": thread_id,
+                    "title": title,
+                    "isGroup": bool(is_group),
+                    "participants": participants,
+                    "unread": 0,
+                    "messages": [],
+                }
+                self.data["threads"][thread_id] = th
+
+            user_msg = {
+                "id": "m-" + uuid.uuid4().hex[:8],
+                "senderId": "active",
+                "senderName": active_sim_name or "Вы",
+                "text": text,
+                "timeLabel": game_time or time.strftime("%H:%M"),
+                "ts": now,
+                "status": "sent",
+                "inviteCard": invite_card,
+                "attachment": attachment,
+            }
+            th["messages"].append(user_msg)
+
+            # Generate 1 or chained 2+ replies (for group threads!)
+            replies = []
+            incoming_list = ai_replies if (ai_replies and len(ai_replies) > 0) else ([ai_reply] if ai_reply else [])
+            if not incoming_list and participants:
+                responder = participants[0] if not is_group else random.choice(participants)
+                incoming_list = [{
+                    "responder": responder,
+                    "text": self._generate_local_reply(responder.get("name", "Собеседник"), text, context="phone"),
+                    "mode": "fallback",
+                }]
+
+            for idx, item in enumerate(incoming_list):
+                responder = (item or {}).get("responder") or (participants[0] if participants else {"id": "demo", "name": "Собеседник"})
+                r_name = responder.get("name", "Собеседник")
+                r_id = str(responder.get("id", "demo"))
+                reply_text = (item or {}).get("text") or self._generate_local_reply(r_name, text, context="phone")
+                reply_mode = (item or {}).get("mode", "fallback")
+                promise_txt = (item or {}).get("promise", "")
+                reply_msg = {
+                    "id": "m-" + uuid.uuid4().hex[:8],
+                    "senderId": r_id,
+                    "senderName": r_name,
+                    "text": reply_text,
+                    "timeLabel": game_time or time.strftime("%H:%M"),
+                    "ts": now + 1 + idx,
+                    "status": "received",
+                    "mode": reply_mode,
+                    "friendshipDelta": (item or {}).get("friendshipDelta", 0),
+                    "romanceDelta": (item or {}).get("romanceDelta", 0),
+                    "newFact": (item or {}).get("newFact", ""),
+                    "promise": promise_txt,
+                    "followUps": (item or {}).get("followUps", []),
+                }
+                th["messages"].append(reply_msg)
+                replies.append(reply_msg)
+
+                if promise_txt:
+                    self.create_timer("Обещание ({}): {}".format(r_name.split(" ")[0], promise_txt[:42]), 30)
+
+                diary_entry = {
+                    "id": "d-" + uuid.uuid4().hex[:8],
+                    "simIds": [str(p.get("id", "")) for p in participants],
+                    "simNames": [p.get("name", "Сим") for p in participants],
+                    "source": "phone",
+                    "text": text,
+                    "replyText": reply_text,
+                    "replyAuthor": r_name,
+                    "timestamp": now + idx,
+                    "gameTime": game_time or time.strftime("%H:%M"),
+                    "lotName": lot_name or "В игре",
+                    "mood": "Общение",
+                    "mode": reply_mode,
+                    "isDemo": False,
+                }
+                self.data["diary"].insert(0, diary_entry)
+
+            self.save()
+            return {"ok": True, "thread": th, "replies": replies}
+
+    def create_group_thread(self, title, participants):
+        with self.lock:
+            tid = "grp-" + uuid.uuid4().hex[:8]
+            names = [p.get("name", "Сим") for p in participants]
+            final_title = title.strip() if title and title.strip() else ", ".join([n.split(" ")[0] for n in names[:3]])
+            th = {
+                "id": tid,
+                "title": final_title or "Новая группа",
+                "isGroup": True,
+                "participants": participants,
+                "unread": 0,
+                "messages": [],
+            }
+            self.data["threads"][tid] = th
+            self.save()
+            return th
+
+    def send_lot_say(self, targets, text, active_sim_name, game_time, lot_name, ai_replies=None):
+        with self.lock:
+            now = int(time.time())
+            bubbles = []
+            by_sim = {}
+            for ar in (ai_replies or []):
+                by_sim[str(ar.get("simId", ""))] = ar
+            for idx, t in enumerate(targets[:3]):
+                r_name = t.get("name", "Сим")
+                r_id = str(t.get("id", "demo"))
+                ar = by_sim.get(r_id)
+                reply_text = (ar or {}).get("text") or self._generate_local_reply(r_name, text, context="lot")
+                reply_mode = (ar or {}).get("mode", "fallback")
+                promise_txt = (ar or {}).get("promise", "")
+                if promise_txt:
+                    self.create_timer("Обещание ({}): {}".format(r_name.split(" ")[0], promise_txt[:42]), 30)
+                bubbles.append({
+                    "id": "b-" + uuid.uuid4().hex[:8],
+                    "simId": r_id,
+                    "simName": r_name,
+                    "text": reply_text,
+                    "mode": reply_mode,
+                    "emotion": (ar or {}).get("emotion", "happy"),
+                    "action": (ar or {}).get("action", "none"),
+                    "friendshipDelta": (ar or {}).get("friendshipDelta", 0),
+                    "romanceDelta": (ar or {}).get("romanceDelta", 0),
+                    "newFact": (ar or {}).get("newFact", ""),
+                    "promise": promise_txt,
+                    "followUps": (ar or {}).get("followUps", []),
+                    "promptText": text,
+                    "slotIndex": idx,
+                    "createdAt": time.time(),
+                })
+                diary_entry = {
+                    "id": "d-" + uuid.uuid4().hex[:8],
+                    "simIds": [r_id],
+                    "simNames": [r_name],
+                    "source": "lot",
+                    "text": text,
+                    "replyText": reply_text,
+                    "replyAuthor": r_name,
+                    "timestamp": now,
+                    "gameTime": game_time or time.strftime("%H:%M"),
+                    "lotName": lot_name or "Текущий участок",
+                    "mood": "Живой разговор",
+                    "mode": reply_mode,
+                    "isDemo": False,
+                }
+                self.data["diary"].insert(0, diary_entry)
+            self.save()
+            return {"ok": True, "bubbles": bubbles}
+
+    def capture_demo_photo(self, mode, lot_name, game_time, participants, image_file=None):
+        with self.lock:
+            palettes = [
+                ["#141e30", "#243b55", "#f7971e", "#ffd200"],
+                ["#0f2027", "#203a43", "#2c5364", "#76b852"],
+                ["#2c3e50", "#4ca1af", "#ff7e5f", "#feb47b"],
+                ["#1f1c2c", "#928dab", "#e65c00", "#f9d423"],
+            ]
+            mode_names = {
+                "photo": "Снимок участка",
+                "selfie": "Селфи",
+                "portrait": "Портрет",
+                "group": "Групповой кадр",
+            }
+            photo = {
+                "id": "photo-" + uuid.uuid4().hex[:8],
+                "title": "{} · {}".format(mode_names.get(mode, "Снимок"), lot_name or "Участок"),
+                "mode": mode,
+                "lotName": lot_name or "Текущий участок",
+                "dateLabel": "Только что · {}".format(game_time or time.strftime("%H:%M")),
+                "participants": participants or ["Активный сим"],
+                "favorite": False,
+                "inMemory": False,
+                "palette": random.choice(palettes),
+                "imageUrl": ("/api/photo_file/" + image_file) if image_file else None,
+                "caption": "Живой игровой снимок камеры SimPulse." if image_file else "Демонстрационный снимок камеры SimPulse.",
+                "isDemo": not bool(image_file),
+            }
+            self.data["photos"].insert(0, photo)
+            self.save()
+            return photo
+
+    def photo_action(self, photo_id, action):
+        with self.lock:
+            photos = self.data["photos"]
+            for i, p in enumerate(photos):
+                if p["id"] == photo_id:
+                    if action == "favorite":
+                        p["favorite"] = not p.get("favorite", False)
+                    elif action == "memory":
+                        p["inMemory"] = True
+                    elif action == "delete":
+                        photos.pop(i)
+                        self.save()
+                        return {"ok": True, "deleted": True}
+                    self.save()
+                    return {"ok": True, "photo": p}
+            return {"ok": False}
+
+    def save_bio(self, sim_id, bio_text):
+        with self.lock:
+            self.data.setdefault("bios", {})[str(sim_id)] = bio_text
+            self.save()
+            return {"ok": True}
+
+    def save_note(self, scope, text):
+        with self.lock:
+            self.data.setdefault("notes", {})[scope] = text
+            self.save()
+            return {"ok": True}
+
+    def create_room(self, name, topic, host_name):
+        with self.lock:
+            room = {
+                "id": "room-" + uuid.uuid4().hex[:8],
+                "name": name or "Новая комната",
+                "host": host_name or "Активный сим",
+                "members": [host_name or "Активный сим"],
+                "status": "Локальная · Демо",
+                "topic": topic or "Свободное общение",
+            }
+            self.data.setdefault("rooms", []).insert(0, room)
+            self.save()
+            return room
+
+    def create_timer(self, title, minutes):
+        with self.lock:
+            m = max(1, int(minutes or 5))
+            t = {
+                "id": "timer-" + uuid.uuid4().hex[:8],
+                "title": title or "Напоминание",
+                "minutes": m,
+                "remainingSec": m * 60,
+                "active": True,
+                "notifyText": "Таймер «{}» завершён! (Демо)".format(title or "Напоминание"),
+            }
+            self.data.setdefault("timers", []).insert(0, t)
+            self.save()
+            return t
+
+    def create_social_post(self, author, lot, text):
+        with self.lock:
+            post = {
+                "id": "post-" + uuid.uuid4().hex[:8],
+                "tab": "for_you",
+                "author": author or "Активный сим",
+                "handle": "@simpulse.local",
+                "time": "Только что",
+                "lot": lot or "Текущий участок",
+                "text": text,
+                "likes": 1,
+                "liked": True,
+                "comments": [],
+                "hasImage": False,
+                "isDemo": True,
+            }
+            self.data.setdefault("socialPosts", []).insert(0, post)
+            self.save()
+            return post
+
+    def demo_bank_transfer(self, person, amount, is_live=False, title=None):
+        with self.lock:
+            amt = abs(int(amount or 100))
+            tx = {
+                "id": "tx-" + uuid.uuid4().hex[:8],
+                "type": "out",
+                "title": title or ("Перевод из бюджета семьи" if is_live else "Демо-перевод (не меняет бюджет)"),
+                "person": person or "Получатель",
+                "amount": -amt,
+                "date": "Только что",
+                "isDemo": not bool(is_live),
+            }
+            if not is_live:
+                self.data["bank"]["balance"] = max(0, int(self.data["bank"].get("balance", 14850)) - amt)
+            self.data["bank"]["transactions"].insert(0, tx)
+            self.save()
+            return tx
+
+    def take_loan(self, title, amount, is_live=False):
+        with self.lock:
+            amt = max(100, abs(int(amount or 1000)))
+            loan = {
+                "id": "loan-" + uuid.uuid4().hex[:6],
+                "title": title or ("Кредит SimBank" if is_live else "Кредит SimBank (Демо)"),
+                "remaining": int(amt * 1.05),
+                "rate": "5.0%",
+                "nextPayment": max(100, int(amt * 0.1)),
+                "isLive": bool(is_live),
+            }
+            self.data["bank"].setdefault("loans", []).insert(0, loan)
+            tx = {
+                "id": "tx-" + uuid.uuid4().hex[:8],
+                "type": "in",
+                "title": "Выдача займа" + ("" if is_live else " (Демо)"),
+                "person": "SimBank",
+                "amount": amt,
+                "date": "Только что",
+                "isDemo": not bool(is_live),
+            }
+            if not is_live:
+                self.data["bank"]["balance"] = int(self.data["bank"].get("balance", 14850)) + amt
+            self.data["bank"]["transactions"].insert(0, tx)
+            self.save()
+            return loan, tx
+
+    def pay_loan(self, loan_id, amount, is_live=False):
+        with self.lock:
+            amt = max(50, abs(int(amount or 250)))
+            loans = self.data["bank"].setdefault("loans", [])
+            paid = None
+            for i, l in enumerate(loans):
+                if l["id"] == loan_id:
+                    pay_amt = min(amt, int(l.get("remaining", amt)))
+                    l["remaining"] = max(0, int(l.get("remaining", 0)) - pay_amt)
+                    paid = (l, pay_amt)
+                    if l["remaining"] == 0:
+                        loans.pop(i)
+                    break
+            if not paid:
+                return None, None
+            l, pay_amt = paid
+            tx = {
+                "id": "tx-" + uuid.uuid4().hex[:8],
+                "type": "out",
+                "title": "Погашение займа" + ("" if is_live else " (Демо)"),
+                "person": "SimBank",
+                "amount": -pay_amt,
+                "date": "Только что",
+                "isDemo": not bool(is_live),
+            }
+            if not is_live:
+                self.data["bank"]["balance"] = max(0, int(self.data["bank"].get("balance", 14850)) - pay_amt)
+            self.data["bank"]["transactions"].insert(0, tx)
+            self.save()
+            return l, tx
+
+    def clear_history(self):
+        with self.lock:
+            self.data["threads"] = {}
+            self.data["diary"] = [d for d in self.data["diary"] if d.get("isDemo")]
+            self.save()
+            return {"ok": True}

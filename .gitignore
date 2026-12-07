@@ -1,0 +1,14 @@
+# Local runtime data & secrets (NEVER commit)
+backend/data/*.db
+backend/data/*.db-wal
+backend/data/*.db-shm
+.env
+*.log
+
+# Build outputs & downloaded SDKs
+dist/
+tools/webview2/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

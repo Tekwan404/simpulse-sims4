@@ -1,0 +1,710 @@
+// World-level UI: Compact Sim Menu, "Сказать" Editor, Speech Bubbles, Profile/Relationships/Memory Window, Bottom-Right Mod Settings Panel
+window.SimPulseWorldUI = (function () {
+  const I = window.SimPulseIcons;
+
+  function esc(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  // ==================== COMPACT SIM MENU ====================
+  function renderSimMenu(app) {
+    const sim = app.ui.simMenuTarget;
+    if (!sim) return '';
+    const preview = app.ui.simMenuPreview;
+    const xPct = Math.max(18, Math.min(82, (sim.screenX || 0.5) * 100));
+    const yPct = Math.max(24, Math.min(72, (sim.screenY || 0.44) * 100));
+
+    if (preview) {
+      return `
+        <div class="sim-menu-ring hit-target" style="left:${xPct}%;top:${yPct}%;">
+          <div class="sim-menu-center">
+            <button class="icon-btn" data-act="sim-menu-preview-back">${I.NAV.back}</button>
+            <div class="row-main">
+              <div class="row-title">${esc(preview.title)}</div>
+              <div class="row-sub">Превью действия · ${esc(sim.name)}</div>
+            </div>
+            <button class="icon-btn" data-act="sim-menu-close">${I.NAV.close}</button>
+          </div>
+          <div class="card" style="font-size:12px;line-height:1.45;color:var(--text-dim);margin-bottom:10px;">
+            <span class="demo-pill" style="margin-bottom:6px;">Демо · Будущий этап</span>
+            <div>${esc(preview.desc)}</div>
+          </div>
+          <button class="btn btn-primary" style="width:100%;" data-act="sim-menu-preview-back">Вернуться к меню</button>
+        </div>`;
+    }
+
+    return `
+      <div class="sim-radial-stage" style="left:${xPct}%;top:${yPct}%;">
+        <div class="sim-radial-hub hit-target">
+          <div class="avatar" style="width:52px;height:52px;">${I.avatarSvg(sim.name, sim.accent, sim.id)}</div>
+          <div class="sim-radial-name">${esc(sim.firstName || sim.name)}</div>
+          <button class="sim-radial-close" data-act="sim-menu-close" title="Закрыть">✕</button>
+        </div>
+        <button class="sim-petal primary hit-target" style="left:50%;top:11%;" data-act="sim-act-say">💬 Сказать</button>
+        <button class="sim-petal hit-target" style="left:82%;top:27%;" data-act="sim-act-group">👥 Группа</button>
+        <button class="sim-petal hit-target" style="left:88%;top:53%;" data-act="open-profile-sim" data-sim="${esc(sim.id)}">🧠 Память</button>
+        <button class="sim-petal hit-target" style="left:77%;top:79%;" data-act="sim-act-bring-closer" data-sim="${esc(sim.id)}">📍 Ближе</button>
+        <button class="sim-petal hit-target" style="left:50%;top:90%;" data-act="sim-act-read-thoughts">✨ Мысли</button>
+        <button class="sim-petal hit-target" style="left:23%;top:79%;" data-act="sim-act-topic" data-topic="Личные чувства и отношения">🎯 Тема</button>
+        <button class="sim-petal hit-target" style="left:12%;top:53%;" data-act="sim-act-topic" data-topic="Планы на вечер и новости города">💭 Обсудить</button>
+        <button class="sim-petal hit-target" style="left:18%;top:27%;" data-act="sim-act-preview" data-title="Ещё действия" data-desc="Дополнительные сценарии: смена тона, сюжетный выбор и быстрые реакции.">⋯ Ещё</button>
+      </div>`;
+  }
+
+  // ==================== "СКАЗАТЬ" MODAL ====================
+  function renderSayModal(app) {
+    const say = app.ui.sayModal;
+    if (!say) return '';
+
+    if (say.step === 'pick_group') {
+      const contacts = app.state.game.contacts || [];
+      const picked = say.targets.map(t => t.id);
+      return `
+        <div style="padding:14px 16px;border-bottom:1px solid rgba(255,255,255,0.1);display:flex;align-items:center;justify-content:space-between;">
+          <div>
+            <div style="font-size:15px;font-weight:700;">Групповой разговор на участке</div>
+            <div style="font-size:11px;color:var(--text-dim);">Выберите участников (от 1 до 3)</div>
+          </div>
+          <button class="icon-btn" data-act="say-cancel">${I.NAV.close}</button>
+        </div>
+        <div style="padding:14px 16px;display:flex;flex-wrap:wrap;gap:10px;max-height:260px;overflow-y:auto;">
+          ${contacts.map(c => {
+            const on = picked.includes(c.id);
+            return `
+              <button class="card card-click" style="width:calc(50% - 5px);display:flex;align-items:center;gap:8px;border-color:${on ? '#5b9bff' : 'rgba(255,255,255,0.12)'};background:${on ? 'rgba(91,155,255,0.2)' : 'rgba(255,255,255,0.06)'};" data-act="say-toggle-target" data-sim="${esc(c.id)}">
+                <div class="avatar sm">${I.avatarSvg(c.name, c.accent)}</div>
+                <div style="text-align:left;min-width:0;flex:1;">
+                  <div class="row-title">${esc(c.firstName || c.name)}</div>
+                  <div class="row-sub">${on ? '✓ Выбран(а)' : 'Нажмите'}</div>
+                </div>
+              </button>`;
+          }).join('')}
+        </div>
+        <div style="padding:12px 16px;border-top:1px solid rgba(255,255,255,0.1);display:flex;justify-content:flex-end;gap:8px;">
+          <button class="btn" data-act="say-cancel">Отмена</button>
+          <button class="btn btn-primary" data-act="say-next-editor" ${say.targets.length === 0 ? 'disabled' : ''}>Далее (${say.targets.length})</button>
+        </div>`;
+    }
+
+    const names = say.targets.map(t => t.name).join(', ');
+    const text = say.text || '';
+    const curTone = say.tone || 'friendly';
+    const tones = [
+      { id: 'friendly', label: '😊 Дружелюбно' },
+      { id: 'flirty',   label: '💘 Флирт' },
+      { id: 'funny',    label: '😄 Шуточно' },
+      { id: 'serious',  label: '🧠 Серьёзно' },
+      { id: 'conflict', label: '⚡ Конфликт' },
+    ];
+    return `
+      <div style="padding:14px 16px;border-bottom:1px solid rgba(255,255,255,0.1);display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+          <div class="avatar sm">${I.avatarSvg(say.targets[0].name, say.targets[0].accent, say.targets[0].id)}</div>
+          <div style="min-width:0;">
+            <div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Сказать: ${esc(names)}</div>
+            <div style="font-size:10.5px;color:var(--text-dim);">Игра на паузе · Enter — отправить, Shift+Enter — новая строка</div>
+          </div>
+        </div>
+        <button class="icon-btn" data-act="say-cancel">${I.NAV.close}</button>
+      </div>
+      <div style="padding:12px 16px 14px;">
+        <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px;">
+          ${tones.map(t => `<button class="quick-chip ${curTone===t.id?'btn-primary':''}" data-act="say-tone" data-val="${t.id}">${t.label}</button>`).join('')}
+        </div>
+        <textarea id="say-textarea" class="sp-textarea" rows="4" maxlength="400" placeholder="Введите реплику для разговора на участке...">${esc(text)}</textarea>
+        <div style="display:flex;justify-content:space-between;margin-top:6px;font-size:11px;color:var(--text-dim);">
+          <span>Запишется в дневник («На участке»)</span>
+          <span id="say-counter">${text.length} / 400</span>
+        </div>
+      </div>
+      <div style="padding:10px 16px 14px;border-top:1px solid rgba(255,255,255,0.08);display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn" data-act="say-cancel">Отмена</button>
+        <button class="btn btn-primary" data-act="say-send">Отправить</button>
+      </div>`;
+  }
+
+  // ==================== SPEECH BUBBLES OVER SIMS ====================
+  function renderBubbles(app) {
+    const bubbles = app.ui.bubbles || [];
+    if (!bubbles.length) return '';
+    const opacity = (app.state.settings && app.state.settings.bubbleOpacity) || 0.94;
+    const contacts = app.state.game.contacts || [];
+
+    return bubbles.map((b, idx) => {
+      const sim = contacts.find(c => c.id === b.simId);
+      let leftPct = sim ? (sim.screenX || 0.5) * 100 : 50;
+      let topPct = sim ? (sim.screenY || 0.36) * 100 : 36;
+
+      // Separate two adjacent bubbles cleanly and clamp inside viewport edges
+      if (bubbles.length > 1) {
+        leftPct += (idx === 0 ? -13 : 13);
+        topPct += (idx === 0 ? 0 : 4);
+      }
+      leftPct = Math.max(16, Math.min(84, leftPct));
+      topPct = Math.max(18, Math.min(68, topPct));
+
+      const actionLabels = {
+        hug: '🤗 Обнимает',
+        flirt: '💘 Флиртует',
+        joke: '😄 Шутит',
+        argue: '⚡ Спорит',
+        compliment: '✨ Комплимент',
+        come_closer: '📍 Подходит ближе',
+      };
+      const actTag = b.action && actionLabels[b.action] ? ` · ${actionLabels[b.action]}` : '';
+      const fTag = b.friendshipDelta ? ` · ${b.friendshipDelta > 0 ? '💚+' : '💔'}${b.friendshipDelta}` : '';
+      const rTag = b.romanceDelta ? ` · 💗${b.romanceDelta > 0 ? '+' : ''}${b.romanceDelta}` : '';
+      const fups = Array.isArray(b.followUps) ? b.followUps.slice(0, 2) : [];
+      const floatDelta = (b.friendshipDelta || b.romanceDelta)
+        ? `<div class="bubble-float-delta">${b.friendshipDelta ? (b.friendshipDelta > 0 ? '💚 +' + b.friendshipDelta + ' Дружба' : '💔 ' + b.friendshipDelta) : ''}${b.romanceDelta ? ' 💗 +' + b.romanceDelta : ''}</div>`
+        : '';
+      const shownText = (b._typedText !== undefined) ? b._typedText : b.text;
+
+      return `
+        <div class="speech-bubble hit-target" data-emotion="${esc(b.emotion || 'happy')}" style="left:${leftPct}%;top:${topPct}%;opacity:${opacity};">
+          ${floatDelta}
+          <div class="bubble-speaker-pill">${esc(b.simName)}${actTag}${fTag}${rTag}</div>
+          <div class="bubble-body">
+            <div class="bubble-text-content" data-bubble-id="${esc(b.id)}">${esc(shownText)}</div>
+            <div class="bubble-actions">
+              ${fups.map(f => `<button class="quick-chip" data-act="bubble-followup" data-sim="${esc(b.simId)}" data-text="${esc(f)}">${esc(f)}</button>`).join('')}
+              <button class="quick-chip" data-act="bubble-continue" data-sim="${esc(b.simId)}">Ответить</button>
+              <button class="quick-chip" data-act="bubble-dismiss" data-id="${esc(b.id)}">✕</button>
+            </div>
+            <div class="bubble-tail"></div>
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  // ==================== PROFILE, RELATIONSHIPS & MEMORY WINDOW (575 x 700) ====================
+  function renderProfileModal(app) {
+    const pm = app.ui.profileModal;
+    if (!pm) return '';
+    const sim = pm.sim || app.state.game.activeSim;
+    const tab = pm.tab || 'thoughts';
+    const contacts = app.state.game.contacts || [];
+    const diary = app.state.diary || [];
+
+    let bodyHtml = '';
+    let bottomSheetHtml = '';
+
+    // Special sub-views: Photo Memory Card or Story Choice Screen
+    if (pm.subView === 'photo_memory' && pm.photoMemory) {
+      const p = pm.photoMemory;
+      bodyHtml = `
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+          <button class="btn btn-sm" data-act="profile-sub-back">← Назад</button>
+          <b>Воспоминание по снимку</b>
+          <span class="live-pill">Фото в памяти</span>
+        </div>
+        <div style="height:210px;border-radius:16px;overflow:hidden;border:1px solid rgba(255,255,255,0.15);margin-bottom:10px;">
+          ${I.photoCanvasSvg(p)}
+        </div>
+        <div class="card" style="display:flex;flex-direction:column;gap:6px;font-size:12.5px;">
+          <div><b>Название:</b> ${esc(p.title)}</div>
+          <div><b>Участок:</b> ${esc(p.lotName)}</div>
+          <div><b>Время:</b> ${esc(p.dateLabel)}</div>
+          <div><b>Участники:</b> ${esc((p.participants || []).join(', '))}</div>
+          <div style="color:var(--text-dim);margin-top:4px;">${esc(p.caption || 'Сохранено в памяти персонажа.')}</div>
+        </div>`;
+    } else if (pm.subView === 'story_choice') {
+      const chosen = pm.storyChosen;
+      const st = pm.storyData || {
+        title: 'Вечерний разговор на террасе',
+        prompt: `${sim.name} задумчиво смотрит на огни города и предлагает вместе запланировать важное событие на выходные. Как вы отреагируете?`,
+        choices: [
+          'Поддержать идею и устроить вечер с друзьями',
+          'Предложить спокойную прогулку вдвоём',
+          'Отложить решение до завтра',
+        ],
+        mode: 'fallback',
+      };
+      bodyHtml = `
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+          <button class="btn btn-sm" data-act="profile-sub-back">← Назад</button>
+          <b>Сюжетный момент</b>
+          <span class="${st.mode === 'ai' ? 'live-pill' : 'demo-pill'}">${st.mode === 'ai' ? '✦ AI-сцена' : 'Локальный режим'}</span>
+          <button class="btn btn-sm" style="margin-left:auto;" data-act="profile-regen-story">↻ Новая</button>
+        </div>
+        <div class="card" style="padding:14px;line-height:1.5;">
+          <div style="font-size:15px;font-weight:700;margin-bottom:6px;">${esc(st.title)}</div>
+          <div style="color:var(--text-dim);margin-bottom:12px;">${esc(st.prompt)}</div>
+          ${chosen ? `
+            <div class="card" style="border-color:rgba(61,220,151,0.45);background:rgba(61,220,151,0.12);">
+              <b>Ваш выбор:</b> ${esc(chosen)}<div style="font-size:11.5px;color:var(--text-dim);margin-top:4px;">Событие сохранено в истории персонажа.</div>
+            </div>` : `
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              ${(st.choices || []).map((ch, idx) => `<button class="btn ${idx===0?'btn-primary':''}" data-act="story-pick" data-val="${esc(ch)}">${esc(ch)}</button>`).join('')}
+            </div>`}
+        </div>`;
+    } else if (tab === 'thoughts') {
+      const thoughts = [
+        { id: 't1', title: 'Настроение: ' + (sim.mood || 'Обычное'), preview: 'Спокойный ритм дня и приятное ожидание новых разговоров.', detail: 'Персонаж чувствует себя уверенно на текущем участке и готов к общению как по телефону, так и лично.' },
+        { id: 't2', title: 'Недавний контекст участка', preview: 'Запоминает последние реплики и атмосферу вокруг.', detail: 'Все реальные переписки в телефоне и реплики через «Сказать» автоматически связываются с общим дневником.' },
+        { id: 't3', title: 'Сюжетный момент · Готов к просмотру', preview: 'Доступна карточка события с коротким выбором (Демо).', detail: 'Нажмите кнопку ниже, чтобы открыть экран демонстрационного выбора.', isStory: true },
+      ];
+      if (pm.selectedThought) {
+        const th = thoughts.find(x => x.id === pm.selectedThought) || thoughts[0];
+        bodyHtml = `
+          <button class="btn btn-sm" style="align-self:flex-start;" data-act="profile-thought-close">← К мыслям</button>
+          <div class="card" style="padding:14px;line-height:1.5;">
+            <div style="font-size:15px;font-weight:700;margin-bottom:6px;">${esc(th.title)}</div>
+            <div style="color:var(--text-dim);">${esc(th.detail)}</div>
+          </div>`;
+      } else {
+        bodyHtml = `
+          <div class="card" style="display:flex;justify-content:space-between;align-items:center;">
+            <div>
+              <div style="font-size:11px;color:var(--text-dim);">Текущее настроение</div>
+              <div style="font-size:16px;font-weight:700;">✦ ${esc(sim.mood || 'Обычное')}</div>
+            </div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end;max-width:290px;">
+              ${(sim.traits || []).map(tr => `<span class="quick-chip">${esc(tr)}</span>`).join('')}
+            </div>
+          </div>
+          ${thoughts.map(th => `
+            <div class="card card-click" data-act="${th.isStory ? 'profile-open-story' : 'profile-thought-open'}" data-id="${th.id}">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <b>${esc(th.title)}</b>
+                <span style="color:var(--text-dim);">›</span>
+              </div>
+              <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px;">${esc(th.preview)}</div>
+            </div>`).join('')}
+          ${(app.state.promises || []).filter(p => p.status === 'pending').length ? `
+            <div class="card">
+              <div style="font-weight:700;margin-bottom:6px;">📅 Активные обещания и планы</div>
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                ${(app.state.promises || []).filter(p => p.status === 'pending').slice(0, 4).map(pr => `
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px;">
+                    <div style="min-width:0;flex:1;"><b>${esc(pr.simName)}:</b> ${esc(pr.title)}</div>
+                    <div style="display:flex;gap:4px;">
+                      <button class="btn btn-sm btn-primary" data-act="promise-status" data-id="${esc(pr.id)}" data-sim="${esc(pr.simId)}" data-val="kept" title="Выполнено (+5 дружбы)">✓</button>
+                      <button class="btn btn-sm btn-danger" data-act="promise-status" data-id="${esc(pr.id)}" data-sim="${esc(pr.simId)}" data-val="broken" title="Нарушено (-5 дружбы)">✕</button>
+                    </div>
+                  </div>`).join('')}
+              </div>
+            </div>` : ''}
+          ${(app.state.rumors || []).length ? `
+            <div class="card">
+              <div style="font-weight:700;margin-bottom:5px;">🗣 Слухи и репутация района</div>
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--text-dim);">
+                ${(app.state.rumors || []).slice(0, 3).map(r => `<div>• ${esc(r.summary)} <span style="opacity:0.6;">(${esc(r.time)})</span></div>`).join('')}
+              </div>
+            </div>` : ''}
+          ${(app.state.photos || []).some(p => p.inMemory) ? `
+            <div class="card card-click" data-act="profile-open-photo-mem">
+              <div style="display:flex;justify-content:space-between;"><b>🖼 Фото в памяти</b><span class="live-pill">Открыть</span></div>
+              <div style="font-size:11.5px;color:var(--text-dim);margin-top:3px;">Перейти к сохранённому снимку из галереи.</div>
+            </div>` : ''}`;
+      }
+    } else if (tab === 'links') {
+      // Interactive node map around active/selected Sim
+      const activeSim = app.state.game.activeSim;
+      const positions = [
+        { x: 24, y: 26 }, { x: 76, y: 28 }, { x: 22, y: 70 }, { x: 78, y: 70 }, { x: 50, y: 18 }, { x: 50, y: 82 }
+      ];
+      bodyHtml = `
+        <div style="font-size:11.5px;color:var(--text-dim);">Нажмите на портрет персонажа, чтобы открыть карточку пары и перейти в общий дневник.</div>
+        <div class="profile-rel-map">
+          <svg style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">
+            ${contacts.slice(0, 6).map((c, i) => {
+              const p = positions[i];
+              const isRom = (c.romance || 0) >= 15;
+              const isNeg = (c.friendship || 0) < 0;
+              const stroke = isRom ? 'rgba(244,114,182,0.75)' : (isNeg ? 'rgba(255,92,114,0.75)' : 'rgba(61,220,151,0.62)');
+              const sw = Math.max(1.8, Math.min(4.8, 1.5 + Math.abs(c.friendship || 20) / 28));
+              const mx = (50 + p.x) / 2;
+              const my = (50 + p.y) / 2;
+              const statusLbl = (c.relBits && c.relBits[0]) || (isRom ? 'Романтика' : ((c.friendship || 0) >= 60 ? 'Близкие' : 'Знакомые'));
+              return `
+                <line x1="50%" y1="50%" x2="${p.x}%" y2="${p.y}%" stroke="${stroke}" stroke-width="${sw.toFixed(1)}" stroke-linecap="round"/>
+                <text x="${mx}%" y="${my}%" fill="rgba(235,245,255,0.85)" font-size="9.5" text-anchor="middle" dy="-4">${esc(statusLbl)}</text>`;
+            }).join('')}
+          </svg>
+          <div class="rel-node" style="left:50%;top:50%;">
+            <div class="avatar lg" style="border:2px solid #5b9bff;">${I.avatarSvg(activeSim.name, activeSim.accent, activeSim.id)}</div>
+            <div class="rel-node-label">${esc(activeSim.firstName || activeSim.name)}</div>
+          </div>
+          ${contacts.slice(0, 6).map((c, i) => {
+            const p = positions[i];
+            const isSel = pm.selectedLinkSimId === c.id;
+            return `
+              <div class="rel-node" style="left:${p.x}%;top:${p.y}%;" data-act="profile-link-select" data-sim="${esc(c.id)}">
+                <div class="avatar" style="width:46px;height:46px;border:${isSel ? '2.5px solid #3ddc97' : '1.5px solid rgba(255,255,255,0.35)'};">${I.avatarSvg(c.name, c.accent, c.id)}</div>
+                <div class="rel-node-label">${esc(c.firstName || c.name)} · ${c.friendship}</div>
+              </div>`;
+          }).join('')}
+        </div>`;
+
+      if (pm.selectedLinkSimId) {
+        const pairSim = contacts.find(c => c.id === pm.selectedLinkSimId) || contacts[0];
+        if (pairSim) {
+          const pairEntries = diary.filter(d => (d.simIds || []).includes(pairSim.id) || (d.simNames || []).includes(pairSim.name));
+          const mem = (pm.pairMemory && pm.pairMemory.simId === pairSim.id) ? pm.pairMemory : null;
+          const summaryText = (mem && mem.relationshipSummary)
+            ? mem.relationshipSummary
+            : 'Нажмите «↻ Обновить память пары», чтобы AI собрал историю отношений, поворотные моменты и факты из дневника.';
+          const tps = (mem && mem.turningPoints) || [];
+          const facts = (mem && mem.facts) || [];
+
+          bottomSheetHtml = `
+            <div class="profile-bottom-sheet">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <div class="avatar sm">${I.avatarSvg(activeSim.name, activeSim.accent, activeSim.id)}</div>
+                  <span style="color:var(--text-dim);">↔</span>
+                  <div class="avatar sm">${I.avatarSvg(pairSim.name, pairSim.accent, pairSim.id)}</div>
+                  <div>
+                    <div style="font-weight:700;">${esc(activeSim.firstName)} и ${esc(pairSim.name)}</div>
+                    <div style="font-size:11px;color:var(--text-dim);">Записей в дневнике: ${pairEntries.length} · Фактов: ${facts.length}</div>
+                  </div>
+                </div>
+                <div style="display:flex;gap:5px;">
+                  <button class="btn btn-sm" data-act="memory-refresh" data-sim="${esc(pairSim.id)}" title="Сгенерировать AI-сводку пары">${pm.memoryLoading ? '…' : '↻ Память AI'}</button>
+                  <button class="icon-btn" data-act="profile-link-close">${I.NAV.close}</button>
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+                <div class="card">
+                  <div style="font-size:10.5px;color:var(--text-dim);">Дружба</div>
+                  <div style="font-weight:700;color:#3ddc97;">${pairSim.friendship || 0} / 100</div>
+                </div>
+                <div class="card">
+                  <div style="font-size:10.5px;color:var(--text-dim);">Романтика</div>
+                  <div style="font-weight:700;color:#f472b6;">${pairSim.romance || 0} / 100</div>
+                </div>
+              </div>
+              <div class="card" style="font-size:11.5px;color:var(--text-dim);margin-bottom:8px;line-height:1.42;">
+                <b style="color:#fff;">История пары:</b> ${esc(summaryText)}
+                ${(mem && mem.goal) ? `<div style="margin-top:5px;"><b style="color:#ffd39b;">🎯 Цель сима:</b> ${esc(mem.goal)}</div>` : ''}
+                ${(mem && mem.secret) ? `<div style="margin-top:4px;"><b style="color:#f472b6;">🔐 Секрет:</b> ${((pairSim.friendship || 0) >= 60 || (pairSim.romance || 0) >= 40 || mem.secretRevealed) ? esc(mem.secret) : 'Скрыт (откроется при дружбе ≥ 60 или романтике ≥ 40)'}</div>` : ''}
+                ${tps.length ? `<div style="margin-top:6px;display:flex;flex-direction:column;gap:3px;">${tps.map(tp => `<div>✦ <b style="color:#cfe3ff;">${esc(tp.title)}</b> — ${esc(tp.detail)}</div>`).join('')}</div>` : ''}
+              </div>
+              <div class="card" style="margin-bottom:8px;">
+                <div style="font-size:11px;font-weight:700;margin-bottom:5px;">Долговременные факты (используются в промптах AI)</div>
+                <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:6px;">
+                  ${facts.length ? facts.map(f => `<span class="quick-chip" style="display:inline-flex;align-items:center;gap:4px;">${esc(f.text)} <b style="cursor:pointer;opacity:0.75;" data-act="memory-fact-del" data-id="${esc(f.id)}" data-sim="${esc(pairSim.id)}">×</b></span>`).join('') : '<span style="font-size:10.5px;color:var(--text-faint);">Фактов пока нет — добавьте свой или нажмите «↻ Память AI».</span>'}
+                </div>
+                <div style="display:flex;gap:5px;">
+                  <input class="sp-input" id="memory-fact-input" style="padding:5px 8px;font-size:11.5px;" placeholder="Закрепить факт о симе..." />
+                  <button class="btn btn-sm btn-primary" data-act="memory-fact-add" data-sim="${esc(pairSim.id)}">+</button>
+                </div>
+              </div>
+              <button class="btn btn-primary" style="width:100%;" data-act="profile-open-pair-diary" data-sim="${esc(pairSim.id)}">📖 Открыть дневник пары (${pairEntries.length})</button>
+            </div>`;
+        }
+      }
+    } else if (tab === 'diary') {
+      const filter = pm.diaryFilter || 'all';
+      const sortAsc = !!pm.diarySortAsc;
+      const pairSimId = pm.diaryPairSimId || null;
+
+      let entries = diary.slice();
+      if (pairSimId) {
+        const ps = contacts.find(c => c.id === pairSimId);
+        entries = entries.filter(d => (d.simIds || []).includes(pairSimId) || (ps && (d.simNames || []).includes(ps.name)));
+      }
+      if (filter !== 'all') {
+        entries = entries.filter(d => d.source === filter);
+      }
+      entries.sort((a, b) => sortAsc ? (a.timestamp - b.timestamp) : (b.timestamp - a.timestamp));
+
+      if (pm.selectedDiaryId) {
+        const entry = diary.find(d => d.id === pm.selectedDiaryId);
+        bodyHtml = `
+          <button class="btn btn-sm" style="align-self:flex-start;" data-act="profile-diary-detail-back">← К дневнику</button>
+          ${entry ? `
+            <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:8px;line-height:1.48;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span class="${entry.source === 'phone' ? 'live-pill' : 'demo-pill'}">${entry.source === 'phone' ? '📱 Телефон' : '🏡 На участке'}</span>
+                <span style="font-size:11px;color:var(--text-dim);">${esc(entry.gameTime)} · ${esc(entry.lotName)}</span>
+              </div>
+              <div><b>Участники:</b> ${esc((entry.simNames || []).join(', '))}</div>
+              <div class="card"><b>Ваша реплика:</b><div style="margin-top:4px;">${esc(entry.text)}</div></div>
+              ${entry.replyText ? `<div class="card"><b>Ответ (${esc(entry.replyAuthor || (entry.simNames && entry.simNames[0]) || 'Сим')}):</b><div style="margin-top:4px;">${esc(entry.replyText)}</div></div>` : ''}
+            </div>` : ''}`;
+      } else {
+        bodyHtml = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+            ${pairSimId ? `<button class="btn btn-sm btn-primary" data-act="profile-back-to-link">← К выбранной связи</button>` : '<span class="live-pill">Общий дневник</span>'}
+            <div style="display:flex;gap:5px;">
+              <button class="btn btn-sm ${filter==='all'?'btn-primary':''}" data-act="diary-filter" data-val="all">Все</button>
+              <button class="btn btn-sm ${filter==='phone'?'btn-primary':''}" data-act="diary-filter" data-val="phone">Телефон</button>
+              <button class="btn btn-sm ${filter==='lot'?'btn-primary':''}" data-act="diary-filter" data-val="lot">На участке</button>
+              <button class="btn btn-sm" data-act="diary-sort">${sortAsc ? '↑ Старые' : '↓ Новые'}</button>
+            </div>
+          </div>
+          ${entries.length ? entries.map(e => `
+            <div class="card card-click" data-act="diary-open-detail" data-id="${esc(e.id)}">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <span class="${e.source === 'phone' ? 'live-pill' : 'demo-pill'}">${e.source === 'phone' ? 'Телефон' : 'На участке'}</span>
+                  <b style="font-size:12px;">${esc((e.simNames || []).join(', '))}</b>
+                  ${e.isDemo ? '<span style="font-size:9.5px;color:var(--text-faint);">(Демо)</span>' : ''}
+                </div>
+                <span style="font-size:10.5px;color:var(--text-dim);">${esc(e.gameTime)}</span>
+              </div>
+              <div style="font-size:12px;color:#fff;margin-bottom:3px;">${esc(e.text)}</div>
+              ${e.replyText ? `<div style="font-size:11px;color:var(--text-dim);">↳ ${esc(e.replyText)}</div>` : ''}
+            </div>`).join('') : '<div class="card" style="text-align:center;color:var(--text-dim);padding:20px;">Записей по выбранному фильтру пока нет. Напишите симу в телефоне или поговорите на участке.</div>'}`;
+      }
+    } else if (tab === 'profile') {
+      const bioVal = (app.state.bios && app.state.bios[sim.id]) || sim.bio || '';
+      const voices = ['Алиса · Тёплый альт', 'Максим · Спокойный баритон', 'Ева · Живой тенор', 'Даниил · Мягкий тембр'];
+      const selVoice = (app.state.settings && app.state.settings.selectedVoice) || voices[0];
+      bodyHtml = `
+        <div class="card" style="display:flex;align-items:center;gap:12px;">
+          <div class="avatar lg">${I.avatarSvg(sim.name, sim.accent)}</div>
+          <div>
+            <div style="font-size:16px;font-weight:700;">${esc(sim.name)}</div>
+            <div style="font-size:11.5px;color:var(--text-dim);">Черты: ${esc((sim.traits || []).join(' · '))}</div>
+          </div>
+        </div>
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <b>Биография и личность</b>
+            ${!pm.editingBio ? `<button class="btn btn-sm" data-act="bio-edit-start">Редактировать</button>` : ''}
+          </div>
+          ${pm.editingBio ? `
+            <textarea id="bio-textarea" class="sp-textarea" rows="4">${esc(bioVal)}</textarea>
+            <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:8px;">
+              <button class="btn btn-sm" data-act="bio-edit-cancel">Отмена</button>
+              <button class="btn btn-sm btn-primary" data-act="bio-edit-save" data-sim="${esc(sim.id)}">Сохранить</button>
+            </div>` : `<div style="font-size:12px;color:var(--text-dim);line-height:1.45;">${esc(bioVal)}</div>`}
+        </div>
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <b>Каталог голосов</b><span class="live-pill">● Озвучка</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${voices.map(v => `
+              <div class="list-row">
+                <div class="row-main"><div class="row-title">${esc(v)}</div></div>
+                <button class="btn btn-sm" data-act="voice-preview" data-val="${esc(v)}">▶</button>
+                <button class="btn btn-sm ${selVoice===v?'btn-primary':''}" data-act="set-setting" data-key="selectedVoice" data-val="${esc(v)}">${selVoice===v?'Выбран':'Выбрать'}</button>
+              </div>`).join('')}
+          </div>
+        </div>`;
+    } else if (tab === 'world') {
+      const notes = app.state.notes || {};
+      const editScope = pm.editingNoteScope;
+      if (editScope) {
+        const titles = { world: 'Заметки мира', lot: 'Заметки участка', household: 'Сводка семьи' };
+        const txt = notes[editScope] || '';
+        bodyHtml = `
+          <div style="font-weight:700;font-size:14px;">Редактор: ${titles[editScope]}</div>
+          <textarea id="world-note-textarea" class="sp-textarea" rows="8" maxlength="600">${esc(txt)}</textarea>
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span style="font-size:11px;color:var(--text-dim);" id="note-counter">${txt.length} / 600</span>
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-sm" data-act="note-cancel">Отмена</button>
+              <button class="btn btn-sm btn-primary" data-act="note-save" data-scope="${editScope}">Сохранить</button>
+            </div>
+          </div>`;
+      } else {
+        const scopes = [
+          { id: 'world', title: 'Заметки мира', text: notes.world },
+          { id: 'lot', title: 'Заметки участка (' + (app.state.game.lot.name || '') + ')', text: notes.lot },
+          { id: 'household', title: 'Сводка семьи', text: notes.household },
+        ];
+        bodyHtml = scopes.map(sc => `
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
+              <b>${esc(sc.title)}</b>
+              <button class="btn btn-sm" data-act="note-edit" data-scope="${sc.id}">Изменить</button>
+            </div>
+            <div style="font-size:12px;color:var(--text-dim);line-height:1.45;">${esc(sc.text || '')}</div>
+          </div>`).join('');
+      }
+    }
+
+    return `
+      <div style="padding:14px 18px;border-bottom:1px solid rgba(255,255,255,0.1);display:flex;align-items:center;justify-content:space-between;background:rgba(16,24,44,0.95);flex-shrink:0;">
+        <div style="display:flex;align-items:center;gap:11px;">
+          <div class="avatar">${I.avatarSvg(sim.name, sim.accent)}</div>
+          <div>
+            <div style="font-size:16px;font-weight:700;">${esc(sim.name)}</div>
+            <div style="font-size:11px;color:var(--text-dim);">Профиль, связи и память · SimPulse</div>
+          </div>
+        </div>
+        <button class="icon-btn" data-act="profile-close" title="Закрыть">${I.NAV.close}</button>
+      </div>
+      <div id="profile-scroll-body" style="flex:1;overflow-y:auto;padding:14px 18px;display:flex;flex-direction:column;gap:10px;">
+        ${bodyHtml}
+      </div>
+      ${bottomSheetHtml}
+      <div style="height:56px;padding:8px 14px;border-top:1px solid rgba(255,255,255,0.1);background:rgba(12,18,34,0.96);display:flex;gap:6px;flex-shrink:0;">
+        ${[
+          { id: 'thoughts', label: 'Мысли' },
+          { id: 'links',    label: 'Связи' },
+          { id: 'diary',    label: 'Дневник' },
+          { id: 'profile',  label: 'Профиль' },
+          { id: 'world',    label: 'Мир' },
+        ].map(t => `<button class="tab-btn ${tab===t.id && !pm.subView ? 'active' : ''}" data-act="profile-tab" data-val="${t.id}">${t.label}</button>`).join('')}
+      </div>`;
+  }
+
+  // ==================== BOTTOM-RIGHT MOD SETTINGS PANEL (~450 x 575) ====================
+  function renderModSettingsPanel(app) {
+    const s = app.state.settings || {};
+    const sizes = [
+      { id: 'small',  label: 'Маленький' },
+      { id: 'medium', label: 'Средний' },
+      { id: 'large',  label: 'Крупный' },
+    ];
+    const langs = [
+      { id: 'ru', label: 'Русский' },
+      { id: 'en', label: 'English' },
+      { id: 'de', label: 'Deutsch' },
+      { id: 'fr', label: 'Français' },
+    ];
+    return `
+      <div style="padding:14px 16px;border-bottom:1px solid rgba(255,255,255,0.1);display:flex;align-items:center;justify-content:space-between;background:rgba(18,26,48,0.92);flex-shrink:0;">
+        <div>
+          <div style="font-size:15px;font-weight:700;">Настройки SimPulse</div>
+          <div style="font-size:11px;color:var(--text-dim);">Локальный прототип · Версия 1.0</div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-sm btn-primary" data-act="open-profile-active">🧠 Профиль сима</button>
+          <button class="icon-btn" data-act="settings-close">${I.NAV.close}</button>
+        </div>
+      </div>
+      <div style="flex:1;overflow-y:auto;padding:12px 16px;display:flex;flex-direction:column;gap:10px;">
+        <!-- Облачка (ALL LIVE controls!) -->
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <b>Облачка реплик</b><span class="live-pill">● Работает</span>
+          </div>
+          <div style="font-size:11px;color:var(--text-dim);margin-bottom:5px;">Размер облачка:</div>
+          <div style="display:flex;gap:6px;margin-bottom:8px;">
+            ${sizes.map(sz => `<button class="btn btn-sm ${s.bubbleSize===sz.id?'btn-primary':''}" style="flex:1;" data-act="set-setting" data-key="bubbleSize" data-val="${sz.id}">${sz.label}</button>`).join('')}
+          </div>
+          <div style="font-size:11px;color:var(--text-dim);margin-bottom:5px;">Длительность показа:</div>
+          <div style="display:flex;gap:6px;margin-bottom:8px;">
+            ${[4, 7, 12].map(sec => `<button class="btn btn-sm ${Number(s.bubbleDuration||7)===sec?'btn-primary':''}" style="flex:1;" data-act="set-setting-num" data-key="bubbleDuration" data-val="${sec}">${sec} сек</button>`).join('')}
+          </div>
+          <div style="font-size:11px;color:var(--text-dim);margin-bottom:5px;">Скорость печати текста:</div>
+          <div style="display:flex;gap:6px;margin-bottom:6px;">
+            ${[{v:0.7,l:'Плавно'},{v:1,l:'Обычно'},{v:1.6,l:'Быстро'}].map(sp => `<button class="btn btn-sm ${Number(s.textSpeed||1)===sp.v?'btn-primary':''}" style="flex:1;" data-act="set-setting-num" data-key="textSpeed" data-val="${sp.v}">${sp.l}</button>`).join('')}
+          </div>
+          <div class="toggle-row"><span>Верхние уведомления</span><button class="switch ${s.topNotifications?'on':''}" data-act="toggle-setting" data-key="topNotifications"></button></div>
+        </div>
+
+        <!-- Телефон (LIVE animations & sounds!) -->
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <b>Телефон</b><span class="live-pill">● Работает</span>
+          </div>
+          <div class="toggle-row">
+            <div><div>Анимации телефона</div><div style="font-size:10.5px;color:var(--text-dim);">При выключении переходы мгновенные</div></div>
+            <button class="switch ${s.animations?'on':''}" data-act="toggle-setting" data-key="animations"></button>
+          </div>
+          <div class="toggle-row"><span>Звуки интерфейса и рингтон</span><button class="switch ${s.soundEnabled?'on':''}" data-act="toggle-setting" data-key="soundEnabled"></button></div>
+        </div>
+
+        <!-- Разговоры и автономность симов (LIVE!) -->
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <b>Автономность и живой город</b><span class="live-pill">● Работает</span>
+          </div>
+          <div class="toggle-row">
+            <div><div>Автономные события симов</div><div style="font-size:10.5px;color:var(--text-dim);">Симы сами пишут, звонят, говорят на участке и постят</div></div>
+            <button class="switch ${s.autoReplies?'on':''}" data-act="toggle-setting" data-key="autoReplies"></button>
+          </div>
+          <div style="font-size:11px;color:var(--text-dim);margin:4px 0 6px;">Частота автономных событий:</div>
+          <div style="display:flex;gap:5px;margin-bottom:8px;">
+            ${[{id:'low',l:'Редко'},{id:'normal',l:'Обычно'},{id:'high',l:'Часто'}].map(f => `<button class="btn btn-sm ${s.autoReplyFreq===f.id?'btn-primary':''}" style="flex:1;" data-act="set-setting" data-key="autoReplyFreq" data-val="${f.id}">${f.l}</button>`).join('')}
+          </div>
+          <div style="font-size:11px;color:var(--text-dim);margin-bottom:5px;">Вызвать живое событие прямо сейчас:</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;">
+            <button class="btn btn-sm" data-act="autonomy-trigger" data-kind="sms">📩 SMS от сима</button>
+            <button class="btn btn-sm" data-act="autonomy-trigger" data-kind="lot_bubble">💬 Реплика на участке</button>
+            <button class="btn btn-sm" data-act="autonomy-trigger" data-kind="npc_banter">🗣 Диалог NPC↔NPC</button>
+            <button class="btn btn-sm" data-act="autonomy-trigger" data-kind="feed_post">🌐 Пост в ленту</button>
+            <button class="btn btn-sm" style="grid-column:span 2;" data-act="autonomy-trigger" data-kind="call">📞 Входящий звонок от сима</button>
+          </div>
+        </div>
+
+        <!-- Голос (LIVE Web Speech TTS!) -->
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <b>Голос симов (TTS)</b><span class="live-pill">● Работает</span>
+          </div>
+          <div class="toggle-row"><span>Озвучивать реплики вслух</span><button class="switch ${s.voiceEnabled?'on':''}" data-act="toggle-setting" data-key="voiceEnabled"></button></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+            <span style="font-size:11px;color:var(--text-dim);">Голос: ${esc(s.selectedVoice || 'Алиса')}</span>
+            <button class="btn btn-sm" data-act="voice-preview" data-val="${esc(s.selectedVoice || 'Алиса')}">▶ Прослушать</button>
+          </div>
+        </div>
+
+        <!-- Язык -->
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <b>Язык общения AI</b><span class="live-pill">● Работает</span>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+            ${langs.map(l => `<button class="btn btn-sm ${s.language===l.id?'btn-primary':''}" data-act="set-setting" data-key="language" data-val="${l.id}">${l.label}</button>`).join('')}
+          </div>
+        </div>
+
+        <!-- Данные, AI и расход (LIVE Backend Config!) -->
+        <div class="card">
+          ${(() => {
+            const bk = app.state.backend || {};
+            const cfg = app.ui.backendConfig || {};
+            const usage = app.ui.backendUsage || {};
+            const statusPill = bk.connected
+              ? (bk.aiReady ? '<span class="live-pill">● Сервер · AI готов</span>' : '<span class="live-pill">● Сервер · Fallback</span>')
+              : '<span class="demo-pill">○ Сервер не запущен</span>';
+            const prov = cfg.provider || 'openrouter';
+            return `
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <b>AI, сервер и расход</b>${statusPill}
+              </div>
+              <div style="font-size:11px;color:var(--text-dim);margin-bottom:8px;">
+                Запросы сегодня: <b>${usage.todayRequests || 0} / ${usage.dailyLimit || cfg.dailyLimit || 500}</b> · Токены: <b>${usage.todayTokens || 0}</b> · Задержка: <b>${usage.avgLatencyMs || 0} мс</b>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;">
+                <input class="sp-input" id="bk-url" placeholder="URL сервера SimPulse" value="${esc(s.backendUrl || 'http://127.0.0.1:41938')}" />
+                <select class="sp-input" id="bk-provider">
+                  <option value="tooken" ${prov==='tooken'?'selected':''}>Tooken Club</option>
+                  <option value="openrouter" ${prov==='openrouter'?'selected':''}>OpenRouter</option>
+                  <option value="openai" ${prov==='openai'?'selected':''}>OpenAI</option>
+                  <option value="deepseek" ${prov==='deepseek'?'selected':''}>DeepSeek</option>
+                  <option value="ollama" ${prov==='ollama'?'selected':''}>Ollama (Локально)</option>
+                  <option value="lmstudio" ${prov==='lmstudio'?'selected':''}>LM Studio (Локально)</option>
+                  <option value="custom" ${prov==='custom'?'selected':''}>Свой OpenAI-совместимый URL</option>
+                </select>
+                <input class="sp-input" id="bk-base-url" placeholder="Base URL (например https://openrouter.ai/api/v1)" value="${esc(cfg.baseUrl || 'https://openrouter.ai/api/v1')}" />
+                <input class="sp-input" id="bk-model" placeholder="Модель (например openai/gpt-4o-mini)" value="${esc(cfg.model || 'openai/gpt-4o-mini')}" />
+                <input class="sp-input" id="bk-api-key" type="password" placeholder="${cfg.hasApiKey ? 'Ключ сохранён (' + esc(cfg.apiKeyMasked) + ') — оставьте пустым' : 'API Key (не нужен для Ollama/LM Studio)'}" value="" />
+                <select class="sp-input" id="bk-style-preset">
+                  <option value="realism" ${(cfg.stylePreset||'realism')==='realism'?'selected':''}>Стиль: Реализм</option>
+                  <option value="drama" ${cfg.stylePreset==='drama'?'selected':''}>Стиль: Драма и интриги</option>
+                  <option value="comedy" ${cfg.stylePreset==='comedy'?'selected':''}>Стиль: Лёгкая комедия</option>
+                  <option value="romance" ${cfg.stylePreset==='romance'?'selected':''}>Стиль: Романтика</option>
+                </select>
+                <textarea class="sp-textarea" id="bk-style-prompt" rows="2" placeholder="Свой системный промпт...">${esc(cfg.stylePrompt || '')}</textarea>
+              </div>
+              ${app.ui.backendTestMsg ? `<div style="font-size:11px;color:#9ec5ff;margin-bottom:8px;">${esc(app.ui.backendTestMsg)}</div>` : ''}
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn btn-sm btn-primary" data-act="backend-save">Сохранить AI</button>
+                <button class="btn btn-sm" data-act="backend-test">Проверить связь</button>
+                <button class="btn btn-sm" data-act="demo-open-sim-menu">💬 Меню сима</button>
+                <button class="btn btn-sm" data-act="trigger-incoming-call">📞 Звонок</button>
+                <button class="btn btn-sm btn-danger" data-act="clear-history">Сброс истории</button>
+              </div>`;
+          })()}
+        </div>
+      </div>`;
+  }
+
+  return {
+    renderSimMenu,
+    renderSayModal,
+    renderBubbles,
+    renderProfileModal,
+    renderModSettingsPanel,
+  };
+})();
