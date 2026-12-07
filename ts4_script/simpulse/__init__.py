@@ -32,11 +32,57 @@ _native_phone_bypass_until = 0.0
 _orig_generate_phone_choices = None
 _phone_hooked = False
 
+_native_sim_menu_bypass_until = 0.0
+_orig_generate_choices = None
+_sim_click_hooked = False
+
 
 def allow_native_phone_temporarily(seconds=10.0):
     global _native_phone_bypass_until
     import time
     _native_phone_bypass_until = time.time() + float(seconds)
+
+
+def allow_native_sim_menu_temporarily(seconds=10.0):
+    global _native_sim_menu_bypass_until
+    import time
+    _native_sim_menu_bypass_until = time.time() + float(seconds)
+
+
+def hook_sim_click(runtime):
+    """Hooks clicking another Sim in the 3D world to open the SimPulse Radial Menu directly."""
+    global _orig_generate_choices, _sim_click_hooked
+    if not IN_TS4 or _sim_click_hooked:
+        return False
+    try:
+        import time
+        from server_commands import interaction_commands
+        orig = getattr(interaction_commands, "generate_choices", None)
+        if orig is None:
+            return False
+        _orig_generate_choices = orig
+
+        @sims4.commands.Command("interactions.choices", command_type=sims4.commands.CommandType.Live)
+        def _simpulse_generate_choices(target_id=None, *args, **kwargs):
+            try:
+                if target_id is not None and time.time() >= _native_sim_menu_bypass_until:
+                    client = services.client_manager().get_first_client()
+                    active_id = client.active_sim_info.sim_id if (client and client.active_sim_info) else None
+                    tid_int = int(target_id)
+                    if tid_int != active_id:
+                        obj = services.object_manager().get(tid_int)
+                        if obj is not None and getattr(obj, "is_sim", False):
+                            runtime.bridge.on_sim_menu_triggered(obj)
+                            return True
+            except Exception:
+                pass
+            return _orig_generate_choices(target_id, *args, **kwargs)
+
+        interaction_commands.generate_choices = _simpulse_generate_choices
+        _sim_click_hooked = True
+        return True
+    except Exception:
+        return False
 
 
 def hook_native_phone_button(runtime):
@@ -139,6 +185,7 @@ class SimPulseRuntime(object):
         self.start_services()
         inject_sim_affordance()
         hook_native_phone_button(self)
+        hook_sim_click(self)
         self.bridge.refresh_snapshot()
         self.backend_launcher.ensure_running(self.backend)
         self.launcher.launch()

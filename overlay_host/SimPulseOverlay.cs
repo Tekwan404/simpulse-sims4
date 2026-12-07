@@ -76,6 +76,9 @@ namespace SimPulseOverlay
         private static extern IntPtr CreateRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect);
 
         [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateEllipticRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect);
+
+        [DllImport("gdi32.dll")]
         private static extern IntPtr CreateRoundRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect, int nWidthEllipse, int nHeightEllipse);
 
         [DllImport("gdi32.dll")]
@@ -239,14 +242,23 @@ namespace SimPulseOverlay
             if (body == _lastRectsKey) return;
             _lastRectsKey = body;
 
-            var list = new List<HitRect>();
+            IntPtr combined = CreateRectRgn(0, 0, 0, 0);
+            int count = 0;
+
             if (!string.IsNullOrWhiteSpace(body))
             {
                 string[] parts = body.Split(';');
                 foreach (string p in parts)
                 {
                     if (string.IsNullOrWhiteSpace(p)) continue;
-                    string[] nums = p.Split(',');
+                    char shape = 'R';
+                    string coords = p;
+                    if (p.Length > 2 && p[1] == ':')
+                    {
+                        shape = p[0];
+                        coords = p.Substring(2);
+                    }
+                    string[] nums = coords.Split(',');
                     if (nums.Length == 4)
                     {
                         int l, t, r, b;
@@ -256,30 +268,33 @@ namespace SimPulseOverlay
                             int.TryParse(nums[3], out b) &&
                             r > l && b > t)
                         {
-                            list.Add(new HitRect { Left = l, Top = t, Right = r, Bottom = b });
+                            IntPtr part;
+                            if (shape == 'E')
+                            {
+                                part = CreateEllipticRgn(l, t, r, b);
+                            }
+                            else if (shape == 'P')
+                            {
+                                int h = b - t;
+                                part = CreateRoundRectRgn(l, t, r, b, h, h);
+                            }
+                            else if (shape == 'F')
+                            {
+                                part = CreateRectRgn(l, t, r, b);
+                            }
+                            else
+                            {
+                                int rad = (r - l) <= 80 ? 22 : 44;
+                                part = CreateRoundRectRgn(l, t, r, b, rad, rad);
+                            }
+                            CombineRgn(combined, combined, part, RGN_OR);
+                            DeleteObject(part);
+                            count++;
                         }
                     }
                 }
             }
 
-            if (list.Count == 0)
-            {
-                IntPtr empty = CreateRectRgn(0, 0, 0, 0);
-                SetWindowRgn(this.Handle, empty, true);
-                return;
-            }
-
-            IntPtr combined = CreateRectRgn(0, 0, 0, 0);
-            for (int i = 0; i < list.Count; i++)
-            {
-                HitRect rc = list[i];
-                // Slight rounding matches phone/buttons cleanly while preserving shadows
-                int rad = (rc.Right - rc.Left) <= 60 ? 22 : 28;
-                IntPtr part = CreateRoundRectRgn(rc.Left, rc.Top, rc.Right, rc.Bottom, rad, rad);
-                CombineRgn(combined, combined, part, RGN_OR);
-                DeleteObject(part);
-            }
-            // Note: Windows takes ownership of 'combined' after SetWindowRgn succeeds
             SetWindowRgn(this.Handle, combined, true);
         }
 
@@ -294,15 +309,7 @@ namespace SimPulseOverlay
                 {
                     ApplyWindowRegion(msg.Substring(6));
                 }
-                else if (msg == "FOCUS:1")
-                {
-                    if (!_standalone)
-                    {
-                        SetForegroundWindow(this.Handle);
-                        _webView.Focus();
-                    }
-                }
-                else if (msg == "FOCUS:0" || msg == "REFOCUS_GAME")
+                else if (msg == "REFOCUS_GAME")
                 {
                     if (!_standalone && _targetHwnd != IntPtr.Zero && IsWindow(_targetHwnd))
                     {

@@ -43,19 +43,30 @@ window.SimPulseBridge = (function () {
         }
         const r = el.getBoundingClientRect();
         if (r.width < 4 || r.height < 4) continue;
-        const pad = 6;
+        let shape = 'R';
+        let pad = 2;
+        if (el.classList.contains('sim-radial-hub') || el.classList.contains('hud-settings-btn')) {
+          shape = 'E';
+          pad = 1;
+        } else if (el.classList.contains('sim-petal')) {
+          shape = 'P';
+          pad = 1;
+        } else if (el.classList.contains('modal-backdrop')) {
+          shape = 'F';
+          pad = 0;
+        }
         const l = Math.max(0, Math.floor((r.left - pad) * dpr));
         const t = Math.max(0, Math.floor((r.top - pad) * dpr));
         const ri = Math.ceil((r.right + pad) * dpr);
         const b = Math.ceil((r.bottom + pad) * dpr);
-        parts.push(`${l},${t},${ri},${b}`);
+        parts.push(`${shape}:${l},${t},${ri},${b}`);
       }
       postHost('RECTS:' + parts.join(';'));
     });
   }
 
-  function setInputFocus(focused) {
-    postHost(focused ? 'FOCUS:1' : 'FOCUS:0');
+  function setInputFocus() {
+    // Native WebView2 focus works cleanly with SetWindowRgn; do not hijack focus in a loop!
   }
 
   function refocusGame() {
@@ -89,22 +100,7 @@ window.SimPulseBridge = (function () {
     });
   }
 
-  // Automatically track text input focus so Cyrillic typing works smoothly without stealing focus otherwise
-  document.addEventListener('focusin', (e) => {
-    const tag = (e.target && e.target.tagName) || '';
-    if (tag === 'INPUT' || tag === 'TEXTAREA') {
-      setInputFocus(true);
-    }
-  });
-  document.addEventListener('focusout', (e) => {
-    setTimeout(() => {
-      const a = document.activeElement;
-      const tag = (a && a.tagName) || '';
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
-        setInputFocus(false);
-      }
-    }, 30);
-  });
+  // Native WebView2 focus is preserved cleanly without Win32 focus fighting.
 
   return {
     hasHost,

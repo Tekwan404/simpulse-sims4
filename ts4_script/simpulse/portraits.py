@@ -93,7 +93,7 @@ class PortraitCache(object):
 
     def refresh_if_needed(self):
         now = time.time()
-        if now - self._last_scan < 8.0:
+        if now - self._last_scan < 2.5:
             return
         self._last_scan = now
         if not self.docs_dir:

@@ -133,25 +133,50 @@ window.SimPulseIcons = (function () {
 
   function avatarSvg(name, accent, simId) {
     const color = accent || '#5b8def';
-    const parts = (name || 'С').trim().split(/\s+/);
-    const initials = ((parts[0] ? parts[0][0] : 'С') + (parts[1] ? parts[1][0] : '')).toUpperCase();
+    const seedStr = String(simId || name || 'sim');
+    let h = 0;
+    for (let i = 0; i < seedStr.length; i++) h = ((h << 5) - h + seedStr.charCodeAt(i)) | 0;
+    h = Math.abs(h);
+
+    const skins = ['#f6d2b8', '#ecc09f', '#d79f78', '#b87d56', '#f9dfc9'];
+    const hairs = ['#231d20', '#4a3122', '#7a4b2a', '#c9974c', '#8c3b2b', '#2f3e52'];
+    const shirts = ['#4b8dff', '#ec6b8a', '#3ddc97', '#9b72f2', '#f59e0b', '#38bdf8'];
+    const skin = skins[h % skins.length];
+    const hair = hairs[(h >> 2) % hairs.length];
+    const shirt = shirts[(h >> 4) % shirts.length];
+    const isFemale = /[аяи]$/i.test((name || '').trim().split(/\s+/)[0]) || (h % 2 === 0);
+
+    const uid = 'av_' + (h % 99999);
     const isRealId = simId && /^\d{6,}$/.test(String(simId));
     const imgTag = isRealId
       ? `<img src="/api/portrait/${simId}.jpg" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%;" onerror="this.remove()" />`
       : '';
+
+    const hairBack = isFemale
+      ? `<path d="M16 28 C16 12, 48 12, 48 28 L49 46 C49 49, 43 49, 42 44 L22 44 C21 49, 15 49, 15 46 Z" fill="${hair}"/>`
+      : '';
+    const hairTop = isFemale
+      ? `<path d="M18 26 C18 13, 46 13, 46 26 C42 20, 35 19, 28 21 C23 22, 20 24, 18 26 Z" fill="${hair}"/>`
+      : `<path d="M19 25 C19 13, 45 13, 45 25 C43 18, 37 17, 31 18 C25 18, 21 21, 19 25 Z" fill="${hair}"/>`;
+
     return `
       <div style="position:relative;width:100%;height:100%;border-radius:50%;overflow:hidden;">
         <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" style="width:100%;height:100%;display:block;">
           <defs>
-            <linearGradient id="av_${initials}_${color.replace('#','')}" x1="0" y1="0" x2="1" y2="1">
+            <linearGradient id="${uid}" x1="0" y1="0" x2="1" y2="1">
               <stop offset="0%" stop-color="${color}"/>
-              <stop offset="100%" stop-color="#1e2948"/>
+              <stop offset="100%" stop-color="#19233d"/>
             </linearGradient>
           </defs>
-          <rect width="64" height="64" fill="url(#av_${initials}_${color.replace('#','')})"/>
-          <circle cx="32" cy="24" r="10" fill="rgba(255,255,255,0.22)"/>
-          <path d="M14 58c2-11 9-17 18-17s16 6 18 17" fill="rgba(255,255,255,0.18)"/>
-          <text x="32" y="38" text-anchor="middle" fill="#ffffff" font-family="Segoe UI, sans-serif" font-weight="700" font-size="21">${initials}</text>
+          <rect width="64" height="64" fill="url(#${uid})"/>
+          ${hairBack}
+          <path d="M12 64 C14 48, 22 44, 32 44 C42 44, 50 48, 52 64 Z" fill="${shirt}"/>
+          <rect x="28" y="37" width="8" height="9" rx="4" fill="${skin}"/>
+          <ellipse cx="32" cy="28" rx="11.5" ry="13" fill="${skin}"/>
+          ${hairTop}
+          <circle cx="27.5" cy="28" r="1.6" fill="#1e2430"/>
+          <circle cx="36.5" cy="28" r="1.6" fill="#1e2430"/>
+          <path d="M28 33.5 Q32 36.8 36 33.5" fill="none" stroke="#8a4b3e" stroke-width="1.6" stroke-linecap="round"/>
         </svg>
         ${imgTag}
       </div>`;

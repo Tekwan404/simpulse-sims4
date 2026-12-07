@@ -501,6 +501,8 @@
             if (ev.type === 'toggle_phone') {
               this.togglePhone();
             } else if (ev.type === 'open_sim_menu' && ev.payload && ev.payload.sim) {
+              this.ui.bubbles = [];
+              this.renderBubbles();
               this.ui.simMenuTarget = ev.payload.sim;
               this.ui.simMenuPreview = null;
               this.renderSimMenu();
@@ -529,8 +531,11 @@
             }
           }
         }
-        // Keep bubbles smoothly anchored as Sims move
-        if (this.ui.bubbles.length) this.renderBubbles();
+        // Keep bubbles smoothly anchored ONLY when no text input is focused
+        const activeTag = (document.activeElement && document.activeElement.tagName) || '';
+        if (this.ui.bubbles.length && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
+          this.renderBubbles();
+        }
       } catch (e) {
         // Standalone fallback if HTTP server is not running
       }
@@ -632,9 +637,27 @@
       const text = (o.text !== undefined ? o.text : (inp ? inp.value : this.ui.chatDrafts[threadId] || '')).trim();
       if (!text && !o.inviteCard && !o.attachment) return;
 
-      this.ui.chatDrafts[threadId] = text;
+      // Optimistic UI: clear input immediately & append user's bubble right away while AI thinks!
+      const finalMsgText = text || (o.inviteCard ? 'Приглашаю тебя на участок!' : 'Отправлено фото');
+      this.ui.chatDrafts[threadId] = '';
+      if (inp) { inp.value = ''; inp.style.height = 'auto'; }
       this.ui.chatErrors[threadId] = '';
       this.ui.chatTyping[threadId] = true;
+
+      const tempId = 'tmp-' + Date.now();
+      th.messages = th.messages || [];
+      th.messages.push({
+        id: tempId,
+        senderId: 'active',
+        senderName: this.state.game.activeSim.name || 'Вы',
+        text: finalMsgText,
+        timeLabel: (this.state.game.clock && this.state.game.clock.timeStr) || '',
+        ts: Math.floor(Date.now() / 1000),
+        status: 'sent',
+        inviteCard: o.inviteCard || null,
+        attachment: o.attachment || null,
+      });
+
       S.msgSend();
       this.showIsland('✦ AI думает…', { eq: true, sticky: true });
       this.renderPhone();
@@ -645,7 +668,7 @@
           participants: th.participants,
           title: th.title,
           isGroup: th.isGroup,
-          text: text || (o.inviteCard ? 'Приглашаю тебя на участок!' : 'Отправлено фото'),
+          text: finalMsgText,
           inviteCard: o.inviteCard || null,
           attachment: o.attachment || null,
           simulateError: !!o.simulateError,
@@ -653,12 +676,14 @@
         this.ui.chatTyping[threadId] = false;
         this.hideIsland();
         if (!res.ok) {
+          // Restore input only on failure
+          th.messages = th.messages.filter(m => m.id !== tempId);
+          this.ui.chatDrafts[threadId] = text;
           this.ui.chatErrors[threadId] = res.error || 'Ошибка отправки';
           this.renderPhone();
           return;
         }
         S.msgRecv();
-        this.ui.chatDrafts[threadId] = '';
         this.state.threads[threadId] = res.thread;
         if (res.replies && res.replies[0] && res.replies[0].newFact) {
           this.showToast('🧠 Запомнил факт', res.replies[0].newFact);
@@ -667,6 +692,9 @@
         this.renderPhone();
       } catch (e) {
         this.ui.chatTyping[threadId] = false;
+        this.hideIsland();
+        th.messages = th.messages.filter(m => m.id !== tempId);
+        this.ui.chatDrafts[threadId] = text;
         this.ui.chatErrors[threadId] = 'Нет связи с локальным мостом.';
         this.renderPhone();
       }
@@ -1134,6 +1162,8 @@
         const sim = (app.state.game.contacts || []).find(c => c.id === sid);
         if (sim) {
           app.togglePhone(false);
+          app.ui.bubbles = [];
+          app.renderBubbles();
           app.ui.simMenuTarget = sim;
           app.ui.simMenuPreview = null;
           app.renderSimMenu();
@@ -1144,10 +1174,20 @@
         const sim = (app.state.game.contacts || []).find(c => c.onLot) || (app.state.game.contacts || [])[0];
         if (sim) {
           app.togglePhone(false);
+          app.ui.bubbles = [];
+          app.renderBubbles();
           app.ui.simMenuTarget = sim;
           app.ui.simMenuPreview = null;
           app.renderSimMenu();
         }
+        break;
+      }
+      case 'sim-native-menu': {
+        app.ui.simMenuTarget = null;
+        app.renderSimMenu();
+        await B.apiPost('/api/game/native_sim_menu', {});
+        app.showToast('Обычное меню игры', 'Кликните по симу в течение 10 сек — откроется штатное меню The Sims 4.');
+        B.refocusGame();
         break;
       }
       case 'open-profile-world':

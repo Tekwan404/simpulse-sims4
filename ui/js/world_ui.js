@@ -47,7 +47,7 @@ window.SimPulseWorldUI = (function () {
         <button class="sim-petal hit-target" style="left:50%;top:90%;" data-act="sim-act-read-thoughts">✨ Мысли</button>
         <button class="sim-petal hit-target" style="left:23%;top:79%;" data-act="sim-act-topic" data-topic="Личные чувства и отношения">🎯 Тема</button>
         <button class="sim-petal hit-target" style="left:12%;top:53%;" data-act="sim-act-topic" data-topic="Планы на вечер и новости города">💭 Обсудить</button>
-        <button class="sim-petal hit-target" style="left:18%;top:27%;" data-act="sim-act-preview" data-title="Ещё действия" data-desc="Дополнительные сценарии: смена тона, сюжетный выбор и быстрые реакции.">⋯ Ещё</button>
+        <button class="sim-petal hit-target" style="left:18%;top:27%;" data-act="sim-native-menu" title="Открыть обычное меню игры">⚙ Игра</button>
       </div>`;
   }
 
