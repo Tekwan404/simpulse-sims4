@@ -30,30 +30,19 @@ namespace SimPulseOverlay
         private WebView2 _webView;
         private IntPtr _targetHwnd = IntPtr.Zero;
         private System.Windows.Forms.Timer _syncTimer;
-        private readonly object _rectLock = new object();
-        private List<HitRect> _hitRects = new List<HitRect>();
-        private bool _isTransparent = true;
-        private bool _inputFocused = false;
+        private string _lastRectsKey = "";
         private bool _overlayVisible = true;
         private Rectangle _lastClientRect = Rectangle.Empty;
         private bool _webViewReady = false;
         private bool _shuttingDown = false;
+        private bool _escapeWasDown = false;
 
         // Win32 Constants
-        private const int GWL_EXSTYLE = -20;
-        private const int WS_EX_LAYERED = 0x00080000;
-        private const int WS_EX_TRANSPARENT = 0x00000020;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
-        private const int WS_EX_NOACTIVATE = 0x08000000;
-        private const int WM_MOUSEACTIVATE = 0x0021;
-        private const int MA_NOACTIVATE = 3;
-        private const int MA_ACTIVATE = 1;
+        private const int RGN_OR = 2;
         private const uint SWP_NOACTIVATE = 0x0010;
-        private const uint SWP_NOMOVE = 0x0002;
-        private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_SHOWWINDOW = 0x0040;
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MARGINS
@@ -83,20 +72,26 @@ namespace SimPulseOverlay
         [DllImport("dwmapi.dll")]
         private static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect);
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateRoundRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect, int nWidthEllipse, int nHeightEllipse);
+
+        [DllImport("gdi32.dll")]
+        private static extern int CombineRgn(IntPtr hrgnDest, IntPtr hrgnSrc1, IntPtr hrgnSrc2, int fnCombineMode);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
 
         [DllImport("user32.dll")]
         private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
 
         [DllImport("user32.dll")]
         private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
-
-        [DllImport("user32.dll")]
-        private static extern bool GetCursorPos(out POINT lpPoint);
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
@@ -130,9 +125,6 @@ namespace SimPulseOverlay
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-
         public OverlayForm(string uiUrl, int targetPid, string userDataDir, bool standalone)
         {
             _uiUrl = uiUrl;
@@ -151,12 +143,10 @@ namespace SimPulseOverlay
             if (_standalone)
             {
                 this.Bounds = new Rectangle(60, 40, 1536, 864);
-                _isTransparent = false;
             }
             else
             {
-                Rectangle screen = Screen.PrimaryScreen.Bounds;
-                this.Bounds = screen;
+                this.Bounds = Screen.PrimaryScreen.Bounds;
             }
 
             _webView = new WebView2
@@ -177,20 +167,10 @@ namespace SimPulseOverlay
                 CreateParams cp = base.CreateParams;
                 if (!_standalone)
                 {
-                    cp.ExStyle |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+                    cp.ExStyle |= WS_EX_TOOLWINDOW;
                 }
                 return cp;
             }
-        }
-
-        protected override void WndProc(ref Message m)
-        {
-            if (m.Msg == WM_MOUSEACTIVATE && !_standalone && !_inputFocused)
-            {
-                m.Result = new IntPtr(MA_NOACTIVATE);
-                return;
-            }
-            base.WndProc(ref m);
         }
 
         private async void OverlayForm_Load(object sender, EventArgs e)
@@ -205,6 +185,13 @@ namespace SimPulseOverlay
                     cyBottomHeight = -1
                 };
                 DwmExtendFrameIntoClientArea(this.Handle, ref margins);
+
+                // Start with an empty region until JS reports exact visible widget rects
+                if (!_standalone)
+                {
+                    IntPtr emptyRgn = CreateRectRgn(0, 0, 0, 0);
+                    SetWindowRgn(this.Handle, emptyRgn, true);
+                }
 
                 Directory.CreateDirectory(_userDataDir);
                 var envOptions = new CoreWebView2EnvironmentOptions("--disable-web-security --allow-file-access-from-files");
@@ -224,7 +211,8 @@ namespace SimPulseOverlay
 
                 if (!_standalone)
                 {
-                    _syncTimer = new System.Windows.Forms.Timer { Interval = 16 };
+                    // Lightweight 100ms sync timer (zero cursor polling, zero WS_EX_TRANSPARENT toggling!)
+                    _syncTimer = new System.Windows.Forms.Timer { Interval = 100 };
                     _syncTimer.Tick += SyncTimer_Tick;
                     _syncTimer.Start();
                 }
@@ -245,6 +233,56 @@ namespace SimPulseOverlay
             }
         }
 
+        private void ApplyWindowRegion(string body)
+        {
+            if (_standalone) return;
+            if (body == _lastRectsKey) return;
+            _lastRectsKey = body;
+
+            var list = new List<HitRect>();
+            if (!string.IsNullOrWhiteSpace(body))
+            {
+                string[] parts = body.Split(';');
+                foreach (string p in parts)
+                {
+                    if (string.IsNullOrWhiteSpace(p)) continue;
+                    string[] nums = p.Split(',');
+                    if (nums.Length == 4)
+                    {
+                        int l, t, r, b;
+                        if (int.TryParse(nums[0], out l) &&
+                            int.TryParse(nums[1], out t) &&
+                            int.TryParse(nums[2], out r) &&
+                            int.TryParse(nums[3], out b) &&
+                            r > l && b > t)
+                        {
+                            list.Add(new HitRect { Left = l, Top = t, Right = r, Bottom = b });
+                        }
+                    }
+                }
+            }
+
+            if (list.Count == 0)
+            {
+                IntPtr empty = CreateRectRgn(0, 0, 0, 0);
+                SetWindowRgn(this.Handle, empty, true);
+                return;
+            }
+
+            IntPtr combined = CreateRectRgn(0, 0, 0, 0);
+            for (int i = 0; i < list.Count; i++)
+            {
+                HitRect rc = list[i];
+                // Slight rounding matches phone/buttons cleanly while preserving shadows
+                int rad = (rc.Right - rc.Left) <= 60 ? 22 : 28;
+                IntPtr part = CreateRoundRectRgn(rc.Left, rc.Top, rc.Right, rc.Bottom, rad, rad);
+                CombineRgn(combined, combined, part, RGN_OR);
+                DeleteObject(part);
+            }
+            // Note: Windows takes ownership of 'combined' after SetWindowRgn succeeds
+            SetWindowRgn(this.Handle, combined, true);
+        }
+
         private void CoreWebView2_WebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
             try
@@ -254,46 +292,19 @@ namespace SimPulseOverlay
 
                 if (msg.StartsWith("RECTS:"))
                 {
-                    // Format: RECTS:l,t,r,b;l,t,r,b;...
-                    string body = msg.Substring(6);
-                    var list = new List<HitRect>();
-                    if (!string.IsNullOrWhiteSpace(body))
-                    {
-                        string[] parts = body.Split(';');
-                        foreach (string p in parts)
-                        {
-                            if (string.IsNullOrWhiteSpace(p)) continue;
-                            string[] nums = p.Split(',');
-                            if (nums.Length == 4)
-                            {
-                                int l, t, r, b;
-                                if (int.TryParse(nums[0], out l) &&
-                                    int.TryParse(nums[1], out t) &&
-                                    int.TryParse(nums[2], out r) &&
-                                    int.TryParse(nums[3], out b))
-                                {
-                                    list.Add(new HitRect { Left = l, Top = t, Right = r, Bottom = b });
-                                }
-                            }
-                        }
-                    }
-                    lock (_rectLock)
-                    {
-                        _hitRects = list;
-                    }
+                    ApplyWindowRegion(msg.Substring(6));
                 }
                 else if (msg == "FOCUS:1")
                 {
-                    SetInputFocus(true);
+                    if (!_standalone)
+                    {
+                        SetForegroundWindow(this.Handle);
+                        _webView.Focus();
+                    }
                 }
-                else if (msg == "FOCUS:0")
+                else if (msg == "FOCUS:0" || msg == "REFOCUS_GAME")
                 {
-                    SetInputFocus(false);
-                }
-                else if (msg == "REFOCUS_GAME")
-                {
-                    SetInputFocus(false);
-                    if (_targetHwnd != IntPtr.Zero && IsWindow(_targetHwnd))
+                    if (!_standalone && _targetHwnd != IntPtr.Zero && IsWindow(_targetHwnd))
                     {
                         SetForegroundWindow(_targetHwnd);
                     }
@@ -314,31 +325,6 @@ namespace SimPulseOverlay
             }
         }
 
-        private void SetInputFocus(bool focused)
-        {
-            if (_standalone) return;
-            _inputFocused = focused;
-            int ex = GetWindowLong(this.Handle, GWL_EXSTYLE);
-            if (focused)
-            {
-                ex &= ~WS_EX_NOACTIVATE;
-                ex &= ~WS_EX_TRANSPARENT;
-                SetWindowLong(this.Handle, GWL_EXSTYLE, ex);
-                _isTransparent = false;
-                SetForegroundWindow(this.Handle);
-                _webView.Focus();
-            }
-            else
-            {
-                ex |= WS_EX_NOACTIVATE;
-                SetWindowLong(this.Handle, GWL_EXSTYLE, ex);
-                if (_targetHwnd != IntPtr.Zero && IsWindow(_targetHwnd))
-                {
-                    SetForegroundWindow(_targetHwnd);
-                }
-            }
-        }
-
         private IntPtr FindTargetWindow()
         {
             if (_targetPid > 0)
@@ -348,10 +334,7 @@ namespace SimPulseOverlay
                     var proc = Process.GetProcessById(_targetPid);
                     if (proc.HasExited) return IntPtr.Zero;
                 }
-                catch
-                {
-                    return IntPtr.Zero;
-                }
+                catch { return IntPtr.Zero; }
             }
 
             IntPtr found = IntPtr.Zero;
@@ -381,13 +364,10 @@ namespace SimPulseOverlay
             return found;
         }
 
-        private bool _escapeWasDown = false;
-
         private void SyncTimer_Tick(object sender, EventArgs e)
         {
             if (_shuttingDown) return;
 
-            // Check target window
             if (_targetHwnd == IntPtr.Zero || !IsWindow(_targetHwnd))
             {
                 _targetHwnd = FindTargetWindow();
@@ -398,28 +378,15 @@ namespace SimPulseOverlay
                         try
                         {
                             var p = Process.GetProcessById(_targetPid);
-                            if (p.HasExited)
-                            {
-                                this.Close();
-                                return;
-                            }
+                            if (p.HasExited) { this.Close(); return; }
                         }
-                        catch
-                        {
-                            this.Close();
-                            return;
-                        }
+                        catch { this.Close(); return; }
                     }
-                    if (_overlayVisible)
-                    {
-                        this.Hide();
-                        _overlayVisible = false;
-                    }
+                    if (_overlayVisible) { this.Hide(); _overlayVisible = false; }
                     return;
                 }
             }
 
-            // Check foreground & minimized
             bool minimized = IsIconic(_targetHwnd) || !IsWindowVisible(_targetHwnd);
             IntPtr fg = GetForegroundWindow();
             uint fgPid = 0;
@@ -445,7 +412,6 @@ namespace SimPulseOverlay
 
             if (!_overlayVisible) return;
 
-            // Sync client rect of Sims 4
             RECT rc;
             if (GetClientRect(_targetHwnd, out rc))
             {
@@ -462,17 +428,12 @@ namespace SimPulseOverlay
                         SetWindowPos(this.Handle, HWND_TOPMOST, targetRect.X, targetRect.Y, targetRect.Width, targetRect.Height, SWP_NOACTIVATE);
                         if (_webViewReady && _webView.CoreWebView2 != null)
                         {
-                            try
-                            {
-                                _webView.CoreWebView2.PostWebMessageAsString("VIEWPORT:" + w + "x" + h);
-                            }
-                            catch { }
+                            try { _webView.CoreWebView2.PostWebMessageAsString("VIEWPORT:" + w + "x" + h); } catch { }
                         }
                     }
                 }
             }
 
-            // Escape key forwarding when TS4 or overlay is active
             bool escDown = (GetAsyncKeyState(0x1B) & 0x8000) != 0;
             if (escDown && !_escapeWasDown)
             {
@@ -482,53 +443,6 @@ namespace SimPulseOverlay
                 }
             }
             _escapeWasDown = escDown;
-
-            // Dynamic hit-test for WS_EX_TRANSPARENT
-            if (_inputFocused)
-            {
-                if (_isTransparent) SetClickThrough(false);
-                return;
-            }
-
-            POINT cur;
-            if (GetCursorPos(out cur))
-            {
-                int relX = cur.X - this.Left;
-                int relY = cur.Y - this.Top;
-                bool hit = false;
-                lock (_rectLock)
-                {
-                    for (int i = 0; i < _hitRects.Count; i++)
-                    {
-                        HitRect r = _hitRects[i];
-                        if (relX >= r.Left && relX <= r.Right && relY >= r.Top && relY <= r.Bottom)
-                        {
-                            hit = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (hit && _isTransparent)
-                {
-                    SetClickThrough(false);
-                }
-                else if (!hit && !_isTransparent)
-                {
-                    SetClickThrough(true);
-                }
-            }
-        }
-
-        private void SetClickThrough(bool clickThrough)
-        {
-            int ex = GetWindowLong(this.Handle, GWL_EXSTYLE);
-            if (clickThrough)
-                ex |= WS_EX_TRANSPARENT;
-            else
-                ex &= ~WS_EX_TRANSPARENT;
-            SetWindowLong(this.Handle, GWL_EXSTYLE, ex);
-            _isTransparent = clickThrough;
         }
 
         private void CaptureGamePhoto(string fileName)
@@ -546,7 +460,6 @@ namespace SimPulseOverlay
                 Rectangle bounds = _lastClientRect != Rectangle.Empty ? _lastClientRect : this.Bounds;
                 if (bounds.Width < 100 || bounds.Height < 100) bounds = Screen.PrimaryScreen.Bounds;
 
-                // Briefly hide overlay so the camera shot captures clean game world
                 bool wasVis = this.Visible;
                 if (wasVis) this.Hide();
                 Application.DoEvents();
@@ -611,7 +524,6 @@ namespace SimPulseOverlay
         [STAThread]
         static void Main(string[] args)
         {
-            // Single-instance mutex
             bool createdNew;
             using (var mutex = new Mutex(true, "Local\\SimPulseOverlay_SingleInstance_Mutex", out createdNew))
             {

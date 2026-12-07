@@ -486,6 +486,15 @@ class SimPulseHTTPServer(object):
                     self._send_json({"ok": True, "started": started, "kind": kind})
                     return
 
+                if path == "/api/game/native_phone":
+                    try:
+                        from simpulse import allow_native_phone_temporarily
+                        allow_native_phone_temporarily(12.0)
+                    except Exception:
+                        pass
+                    self._send_json({"ok": True})
+                    return
+
                 if path == "/api/game/pause":
                     res = parent._run_on_main(parent.bridge.pause_for_input)
                     self._send_json(res or {"ok": True})

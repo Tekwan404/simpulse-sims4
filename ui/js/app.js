@@ -190,7 +190,7 @@
         this.ui.phoneSheet = null;
         this.ui.phoneStack = [{ screen: 'lock' }];
         anchor.classList.remove('closed');
-        btn.classList.add('active');
+        if (btn) btn.classList.add('active');
         S.unlock();
         this.renderPhone();
         const animOn = this.state.settings.animations !== false;
@@ -209,7 +209,7 @@
         this.ui.phoneSheet = null;
         this.ui.incomingCall = null;
         anchor.classList.add('closed');
-        btn.classList.remove('active');
+        if (btn) btn.classList.remove('active');
         document.getElementById('phone-shell').classList.remove('landscape');
         B.refocusGame();
       }
@@ -274,6 +274,7 @@
     // ==================== RENDERERS ====================
     renderHud() {
       const badge = document.getElementById('hud-phone-badge');
+      if (!badge) return;
       const unread = this.getTotalUnread();
       if (unread > 0) {
         badge.textContent = String(unread);
@@ -494,10 +495,12 @@
         this.applySettingsToDOM();
         this.renderHud();
 
-        // Process pending game events (e.g., Sim pie menu click, autonomous SMS/bubbles, calls)
+        // Process pending game events (e.g., native phone click, Sim pie menu, autonomous SMS/bubbles, calls)
         if (data.events && data.events.length) {
           for (const ev of data.events) {
-            if (ev.type === 'open_sim_menu' && ev.payload && ev.payload.sim) {
+            if (ev.type === 'toggle_phone') {
+              this.togglePhone();
+            } else if (ev.type === 'open_sim_menu' && ev.payload && ev.payload.sim) {
               this.ui.simMenuTarget = ev.payload.sim;
               this.ui.simMenuPreview = null;
               this.renderSimMenu();
@@ -674,7 +677,8 @@
       if (!this.ui.phoneOpen) {
         this.ui.phoneOpen = true;
         document.getElementById('phone-anchor').classList.remove('closed');
-        document.getElementById('hud-phone-btn').classList.add('active');
+        const pbtn = document.getElementById('hud-phone-btn');
+        if (pbtn) pbtn.classList.add('active');
         this.ui.phoneStack = [{ screen: 'home' }];
       }
       this.ui.incomingCall = c;
@@ -1157,13 +1161,8 @@
         break;
       case 'reveal-native-phone': {
         app.togglePhone(false);
-        const hbtn = document.getElementById('hud-phone-btn');
-        if (hbtn) {
-          hbtn.classList.add('hidden');
-          B.syncHitRects();
-          app.showToast('Обычный телефон', 'Кнопка SimPulse скрыта на 8 сек — нажмите на штатный телефон игры.');
-          setTimeout(() => { hbtn.classList.remove('hidden'); B.syncHitRects(); }, 8000);
-        }
+        await B.apiPost('/api/game/native_phone', {});
+        app.showToast('Обычный телефон', 'Нажмите на телефон в HUD в течение 12 сек — откроется штатный телефон игры.');
         break;
       }
       case 'room-open': {
@@ -1602,12 +1601,16 @@
   });
 
   // Static HUD buttons & Home Bar
-  document.getElementById('hud-phone-icon').innerHTML = I.NAV.hudPhone;
+  const phoneIconEl = document.getElementById('hud-phone-icon');
+  if (phoneIconEl) phoneIconEl.innerHTML = I.NAV.hudPhone;
   document.getElementById('hud-settings-icon').innerHTML = I.NAV.hudSettings;
 
-  document.getElementById('hud-phone-btn').addEventListener('click', () => {
-    app.togglePhone();
-  });
+  const phoneBtnEl = document.getElementById('hud-phone-btn');
+  if (phoneBtnEl) {
+    phoneBtnEl.addEventListener('click', () => {
+      app.togglePhone();
+    });
+  }
   document.getElementById('hud-settings-btn').addEventListener('click', async () => {
     app.ui.settingsOpen = !app.ui.settingsOpen;
     app.renderSettingsPanel();
@@ -1653,12 +1656,12 @@
     }
   });
 
-  // Init + live 1-second timer countdown tick
+  // Init + responsive polling (450ms for instant native-phone click response)
   app.applySettingsToDOM();
   app.updateViewportScale();
   app.refreshState();
-  setInterval(() => app.refreshState(), 750);
-  setInterval(() => B.syncHitRects(), 400);
+  setInterval(() => app.refreshState(), 450);
+  setInterval(() => B.syncHitRects(), 500);
   setInterval(() => {
     let changed = false;
     for (const t of (app.state.timers || [])) {

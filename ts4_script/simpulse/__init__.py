@@ -19,12 +19,53 @@ try:
     import alarms
     import clock
     import services
+    import sims4.commands
     import sims4.resources
     from sims4.tuning.instance_manager import InstanceManager
     from zone import Zone
     IN_TS4 = True
 except Exception:
     IN_TS4 = False
+
+
+_native_phone_bypass_until = 0.0
+_orig_generate_phone_choices = None
+_phone_hooked = False
+
+
+def allow_native_phone_temporarily(seconds=10.0):
+    global _native_phone_bypass_until
+    import time
+    _native_phone_bypass_until = time.time() + float(seconds)
+
+
+def hook_native_phone_button(runtime):
+    global _orig_generate_phone_choices, _phone_hooked
+    if not IN_TS4 or _phone_hooked:
+        return False
+    try:
+        import time
+        from server_commands import interaction_commands
+        orig = getattr(interaction_commands, "generate_phone_choices", None)
+        if orig is None:
+            return False
+        _orig_generate_phone_choices = orig
+
+        @sims4.commands.Command("interactions.phone_choices", command_type=sims4.commands.CommandType.Live)
+        def _simpulse_phone_choices(*args, **kwargs):
+            if time.time() < _native_phone_bypass_until:
+                return _orig_generate_phone_choices(*args, **kwargs)
+            try:
+                runtime.store.push_event("toggle_phone", {})
+            except Exception:
+                pass
+            return True
+
+        interaction_commands.generate_phone_choices = _simpulse_phone_choices
+        _phone_hooked = True
+        return True
+    except Exception:
+        return False
 
 
 class SimPulseRuntime(object):
@@ -97,6 +138,7 @@ class SimPulseRuntime(object):
     def on_zone_ready(self):
         self.start_services()
         inject_sim_affordance()
+        hook_native_phone_button(self)
         self.bridge.refresh_snapshot()
         self.backend_launcher.ensure_running(self.backend)
         self.launcher.launch()
