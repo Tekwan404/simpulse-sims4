@@ -187,6 +187,7 @@
       const anchor = document.getElementById('phone-anchor');
       const btn = document.getElementById('hud-phone-btn');
       if (next) {
+        if (this.ui.simMenuTarget) { this.ui.simMenuTarget = null; this.renderSimMenu(); }
         this.ui.phoneSheet = null;
         this.ui.phoneStack = [{ screen: 'lock' }];
         anchor.classList.remove('closed');
@@ -478,7 +479,14 @@
         this.state.game = data.game || this.state.game;
         this.state.backend = data.backend || this.state.backend;
         this.state.settings = data.settings || this.state.settings;
-        this.state.threads = data.threads || {};
+        // Preserve any thread currently awaiting an AI response so optimistic bubbles never vanish
+        const incomingThreads = data.threads || {};
+        for (const tid of Object.keys(this.ui.chatTyping || {})) {
+          if (this.ui.chatTyping[tid] && this.state.threads[tid]) {
+            incomingThreads[tid] = this.state.threads[tid];
+          }
+        }
+        this.state.threads = incomingThreads;
         this.state.diary = data.diary || [];
         this.state.photos = data.photos || [];
         this.state.notes = data.notes || {};
@@ -1653,6 +1661,10 @@
   }
   document.getElementById('hud-settings-btn').addEventListener('click', async () => {
     app.ui.settingsOpen = !app.ui.settingsOpen;
+    if (app.ui.settingsOpen && app.ui.simMenuTarget) {
+      app.ui.simMenuTarget = null;
+      app.renderSimMenu();
+    }
     app.renderSettingsPanel();
     if (app.ui.settingsOpen) {
       try {
@@ -1716,7 +1728,8 @@
         }
       }
     }
-    if (changed && app.ui.phoneOpen && app.currentPhoneRoute().screen === 'timers') {
+    const activeTag = (document.activeElement && document.activeElement.tagName) || '';
+    if (changed && app.ui.phoneOpen && app.currentPhoneRoute().screen === 'timers' && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
       app.renderPhone();
     }
   }, 1000);

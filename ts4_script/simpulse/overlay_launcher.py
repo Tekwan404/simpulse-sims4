@@ -9,18 +9,12 @@ class OverlayLauncher(object):
         self._proc = None
 
     def find_overlay_paths(self):
+        from simpulse.paths import get_ts4_docs_dir
+        docs = get_ts4_docs_dir()
         candidates = []
-        # 1) Relative to Mods/SimPulse/SimPulseOverlay
-        docs_candidates = [
-            os.path.join(os.path.expanduser("~"), "OneDrive", "Документы", "Electronic Arts", "The Sims 4", "Mods", "SimPulse", "SimPulseOverlay"),
-            os.path.join(os.path.expanduser("~"), "Documents", "Electronic Arts", "The Sims 4", "Mods", "SimPulse", "SimPulseOverlay"),
-            os.path.join(os.path.expanduser("~"), "OneDrive", "Документы", "Electronic Arts", "The Sims 4", "Mods", "SimPulseOverlay"),
-            os.path.join(os.path.expanduser("~"), "Documents", "Electronic Arts", "The Sims 4", "Mods", "SimPulseOverlay"),
-        ]
-        # 2) Relative to this script's zip location
+        # 1) Relative to this script's zip location
         try:
             here = os.path.abspath(__file__)
-            # Inside .ts4script: .../Mods/SimPulse/SimPulse.ts4script/simpulse/overlay_launcher.py
             parts = here
             for _ in range(5):
                 parts = os.path.dirname(parts)
@@ -29,7 +23,11 @@ class OverlayLauncher(object):
                     candidates.append(cand)
         except Exception:
             pass
-        candidates.extend(docs_candidates)
+        # 2) Standard Mods/SimPulse/SimPulseOverlay
+        candidates.extend([
+            os.path.join(docs, "Mods", "SimPulse", "SimPulseOverlay"),
+            os.path.join(docs, "Mods", "SimPulseOverlay"),
+        ])
 
         for folder in candidates:
             exe = os.path.join(folder, "SimPulseOverlay.exe")

@@ -44,21 +44,27 @@ window.SimPulseBridge = (function () {
         const r = el.getBoundingClientRect();
         if (r.width < 4 || r.height < 4) continue;
         let shape = 'R';
-        let pad = 2;
+        let padL = 2, padT = 2, padR = 2, padB = 2;
         if (el.classList.contains('sim-radial-hub') || el.classList.contains('hud-settings-btn')) {
           shape = 'E';
-          pad = 1;
+          padL = padT = padR = padB = 1;
         } else if (el.classList.contains('sim-petal')) {
           shape = 'P';
-          pad = 1;
+          padL = padT = padR = padB = 1;
         } else if (el.classList.contains('modal-backdrop')) {
           shape = 'F';
-          pad = 0;
+          padL = padT = padR = padB = 0;
+        } else if (el.classList.contains('speech-bubble')) {
+          shape = 'R';
+          padL = 8; padR = 8; padT = 28; padB = 12;
+        } else if (el.classList.contains('phone-shell')) {
+          shape = 'R';
+          padL = padT = padR = padB = 4;
         }
-        const l = Math.max(0, Math.floor((r.left - pad) * dpr));
-        const t = Math.max(0, Math.floor((r.top - pad) * dpr));
-        const ri = Math.ceil((r.right + pad) * dpr);
-        const b = Math.ceil((r.bottom + pad) * dpr);
+        const l = Math.max(0, Math.floor((r.left - padL) * dpr));
+        const t = Math.max(0, Math.floor((r.top - padT) * dpr));
+        const ri = Math.ceil((r.right + padR) * dpr);
+        const b = Math.ceil((r.bottom + padB) * dpr);
         parts.push(`${shape}:${l},${t},${ri},${b}`);
       }
       postHost('RECTS:' + parts.join(';'));

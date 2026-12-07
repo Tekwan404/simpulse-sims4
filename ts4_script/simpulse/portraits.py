@@ -17,13 +17,8 @@ class PortraitCache(object):
         self._last_scan = 0.0
 
     def _find_ts4_docs(self):
-        for p in [
-            os.path.join(os.path.expanduser("~"), "OneDrive", "Документы", "Electronic Arts", "The Sims 4"),
-            os.path.join(os.path.expanduser("~"), "Documents", "Electronic Arts", "The Sims 4"),
-        ]:
-            if os.path.isdir(p):
-                return p
-        return ""
+        from simpulse.paths import get_ts4_docs_dir
+        return get_ts4_docs_dir()
 
     def _scan_dbpf(self, pkg_path):
         if not os.path.isfile(pkg_path):

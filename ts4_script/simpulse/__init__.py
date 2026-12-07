@@ -50,11 +50,12 @@ def allow_native_sim_menu_temporarily(seconds=10.0):
 
 
 def hook_sim_click(runtime):
-    """Hooks clicking another Sim in the 3D world to open the SimPulse Radial Menu directly."""
+    """Hooks clicking another Sim in the 3D world to open the SimPulse Radial Menu directly (preserving exact TS4 signature)."""
     global _orig_generate_choices, _sim_click_hooked
     if not IN_TS4 or _sim_click_hooked:
         return False
     try:
+        import functools
         import time
         from server_commands import interaction_commands
         orig = getattr(interaction_commands, "generate_choices", None)
@@ -62,22 +63,25 @@ def hook_sim_click(runtime):
             return False
         _orig_generate_choices = orig
 
-        @sims4.commands.Command("interactions.choices", command_type=sims4.commands.CommandType.Live)
-        def _simpulse_generate_choices(target_id=None, *args, **kwargs):
+        @functools.wraps(orig)
+        def _simpulse_generate_choices(*args, **kwargs):
             try:
-                if target_id is not None and time.time() >= _native_sim_menu_bypass_until:
-                    client = services.client_manager().get_first_client()
-                    active_id = client.active_sim_info.sim_id if (client and client.active_sim_info) else None
-                    tid_int = int(target_id)
-                    if tid_int != active_id:
-                        obj = services.object_manager().get(tid_int)
-                        if obj is not None and getattr(obj, "is_sim", False):
-                            runtime.bridge.on_sim_menu_triggered(obj)
-                            return True
+                if time.time() >= _native_sim_menu_bypass_until and not kwargs.get("shift", False):
+                    raw_tid = kwargs.get("target_id") if "target_id" in kwargs else (args[0] if len(args) > 0 else None)
+                    if raw_tid is not None:
+                        client = services.client_manager().get_first_client()
+                        active_id = client.active_sim_info.sim_id if (client and client.active_sim_info) else None
+                        tid_int = int(raw_tid)
+                        if tid_int != active_id:
+                            obj = services.object_manager().get(tid_int)
+                            if obj is not None and getattr(obj, "is_sim", False):
+                                runtime.bridge.on_sim_menu_triggered(obj)
+                                return True
             except Exception:
                 pass
-            return _orig_generate_choices(target_id, *args, **kwargs)
+            return _orig_generate_choices(*args, **kwargs)
 
+        sims4.commands.Command("interactions.choices", command_type=sims4.commands.CommandType.Live)(_simpulse_generate_choices)
         interaction_commands.generate_choices = _simpulse_generate_choices
         _sim_click_hooked = True
         return True
@@ -90,6 +94,7 @@ def hook_native_phone_button(runtime):
     if not IN_TS4 or _phone_hooked:
         return False
     try:
+        import functools
         import time
         from server_commands import interaction_commands
         orig = getattr(interaction_commands, "generate_phone_choices", None)
@@ -97,7 +102,7 @@ def hook_native_phone_button(runtime):
             return False
         _orig_generate_phone_choices = orig
 
-        @sims4.commands.Command("interactions.phone_choices", command_type=sims4.commands.CommandType.Live)
+        @functools.wraps(orig)
         def _simpulse_phone_choices(*args, **kwargs):
             if time.time() < _native_phone_bypass_until:
                 return _orig_generate_phone_choices(*args, **kwargs)
@@ -107,6 +112,7 @@ def hook_native_phone_button(runtime):
                 pass
             return True
 
+        sims4.commands.Command("interactions.phone_choices", command_type=sims4.commands.CommandType.Live)(_simpulse_phone_choices)
         interaction_commands.generate_phone_choices = _simpulse_phone_choices
         _phone_hooked = True
         return True

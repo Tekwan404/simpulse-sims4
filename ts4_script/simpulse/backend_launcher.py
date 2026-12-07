@@ -24,11 +24,23 @@ class BackendLauncher(object):
         return None
 
     def _find_server_js(self):
-        candidates = [
+        from simpulse.paths import get_ts4_docs_dir
+        docs = get_ts4_docs_dir()
+        candidates = []
+        try:
+            here = os.path.abspath(__file__)
+            parts = here
+            for _ in range(5):
+                parts = os.path.dirname(parts)
+                cand = os.path.join(parts, "backend", "src", "server.js")
+                if cand not in candidates:
+                    candidates.append(cand)
+        except Exception:
+            pass
+        candidates.extend([
+            os.path.join(docs, "Mods", "SimPulse", "backend", "src", "server.js"),
             os.path.join(os.path.expanduser("~"), ".gemini", "antigravity", "scratch", "simpulse", "backend", "src", "server.js"),
-            os.path.join(os.path.expanduser("~"), "OneDrive", "Документы", "Electronic Arts", "The Sims 4", "Mods", "SimPulse", "backend", "src", "server.js"),
-            os.path.join(os.path.expanduser("~"), "Documents", "Electronic Arts", "The Sims 4", "Mods", "SimPulse", "backend", "src", "server.js"),
-        ]
+        ])
         for c in candidates:
             if os.path.isfile(c):
                 return c

@@ -7,12 +7,12 @@ import time
 import uuid
 
 
+from simpulse.paths import get_ts4_docs_dir
+
+
 def _default_data_dir():
     try:
-        docs = os.path.join(os.path.expanduser("~"), "OneDrive", "Документы", "Electronic Arts", "The Sims 4")
-        if not os.path.isdir(docs):
-            docs = os.path.join(os.path.expanduser("~"), "Documents", "Electronic Arts", "The Sims 4")
-        data_dir = os.path.join(docs, "SimPulseData")
+        data_dir = os.path.join(get_ts4_docs_dir(), "SimPulseData")
         os.makedirs(data_dir, exist_ok=True)
         return data_dir
     except Exception:
