@@ -195,6 +195,7 @@ class SimPulseHTTPServer(object):
                             "rumors": bk["rumors"] or [],
                             "promises": bk["promises"] or [],
                             "bank": parent.store.data.get("bank", {}),
+                            "approach": parent.bridge.get_approach_state(),
                             "events": parent.store.pop_events(),
                         }
                     self._send_json(payload)
@@ -433,6 +434,30 @@ class SimPulseHTTPServer(object):
                             r = parent._run_on_main(lambda s=sid: parent.bridge.ensure_sims_chatting(s, force=False))
                             results.append(r or {"ok": False})
                     self._send_json({"ok": True, "results": results})
+                    return
+
+                if path == "/api/lot/approach":
+                    targets = body.get("targets", [])
+                    parent._run_on_main(parent.bridge.restore_speed_after_input)
+                    primary = targets[0] if targets else None
+                    sid = primary.get("id") if isinstance(primary, dict) else (str(primary) if primary else "")
+                    tname = (primary.get("name") or primary.get("firstName") or "Персонаж") if isinstance(primary, dict) else "Персонаж"
+                    if not sid:
+                        self._send_json({"ok": False, "status": "failed", "reasonCode": "no_target", "reasonText": "Не выбран собеседник."})
+                        return
+                    res = parent._run_on_main(lambda s=sid, n=tname: parent.bridge.begin_approach(s, n))
+                    self._send_json(res or {"ok": False, "status": "failed", "reasonCode": "error", "reasonText": "Не удалось начать подход."})
+                    return
+
+                if path == "/api/lot/approach/cancel":
+                    res = parent._run_on_main(lambda: parent.bridge.cancel_approach(cancel_in_game=True))
+                    self._send_json(res or {"ok": True})
+                    return
+
+                if path == "/api/lot/approach/clear":
+                    aid = body.get("approachId")
+                    res = parent._run_on_main(lambda a=aid: parent.bridge.clear_approach(a))
+                    self._send_json(res or {"ok": True})
                     return
 
                 if path == "/api/lot/say":

@@ -162,6 +162,7 @@ class SimPulseRuntime(object):
                 except queue.Empty:
                     break
                 job()
+            self.bridge.poll_pending_approach()
             now = time.time()
             if now - self._last_snap_ts >= 0.5:
                 self._last_snap_ts = now

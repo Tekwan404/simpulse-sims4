@@ -1595,6 +1595,79 @@ body[data-bubble-size="large"] .speech-bubble { max-width: 355px; font-size: 15p
   animation: fadeSlideDown var(--anim-med) var(--ease-spring);
 }
 
+/* Non-blocking Sim Approach Status / Retry Banner */
+.approach-banner {
+  position: fixed;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 82;
+  min-width: 310px;
+  max-width: 470px;
+  padding: 11px 14px;
+  border-radius: 16px;
+  background: rgba(13, 21, 42, 0.95);
+  border: 1px solid rgba(91, 155, 255, 0.5);
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  animation: fadeSlideDown var(--anim-med) var(--ease-spring);
+}
+.approach-banner.failed {
+  border-color: rgba(255, 110, 128, 0.65);
+  background: rgba(34, 16, 28, 0.96);
+}
+.approach-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #5b9bff;
+  box-shadow: 0 0 10px rgba(91, 155, 255, 0.85);
+  flex-shrink: 0;
+  animation: approachPulse 1.3s ease-in-out infinite;
+}
+.approach-banner.failed .approach-dot {
+  background: #ff5c72;
+  box-shadow: 0 0 10px rgba(255, 92, 114, 0.85);
+  animation: none;
+}
+@keyframes approachPulse {
+  0%, 100% { transform: scale(0.9); opacity: 0.65; }
+  50% { transform: scale(1.22); opacity: 1; }
+}
+.approach-main {
+  flex: 1;
+  min-width: 0;
+}
+.approach-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #f4f7ff;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.approach-dist {
+  font-size: 11px;
+  font-weight: 600;
+  color: #9ec5ff;
+}
+.approach-draft {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.approach-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* Keyframes */
 @keyframes fadeIn {
   from { opacity: 0; }

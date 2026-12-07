@@ -43,6 +43,8 @@ class GameBridge(object):
         self._lock = threading.RLock()
         self._action_cache = None
         self._last_action_debug = {}
+        self._pending_approach = None
+        self._approach_seq = 0
         self._cached_snapshot = self._demo_snapshot()
 
     def _demo_snapshot(self):
@@ -664,15 +666,13 @@ class GameBridge(object):
         return cache
 
     def check_lot_targets(self, targets):
-        """Verifies whether on-lot dialogue targets are still on the lot and within conversation distance."""
+        """Verifies whether on-lot dialogue targets are still on the lot (distance alone never blocks starting a chat)."""
         if not IN_TS4:
             return {"ok": True, "valid": list(targets or []), "departed": []}
         try:
             client = services.client_manager().get_first_client()
             if client is None or client.active_sim is None:
                 return {"ok": True, "valid": list(targets or []), "departed": []}
-            active_sim = client.active_sim
-            a_pos = active_sim.position
             valid = []
             departed = []
             for t in (targets or []):
@@ -681,19 +681,300 @@ class GameBridge(object):
                 inst = self._find_sim_instance(sid)
                 if inst is None:
                     departed.append({"id": sid, "name": tname, "reason": "off_lot", "distance": 999.0})
-                    continue
-                try:
-                    p = inst.position
-                    dist = math.hypot(float(p.x - a_pos.x), float(p.z - a_pos.z))
-                except Exception:
-                    dist = 0.0
-                if dist > 16.0:
-                    departed.append({"id": sid, "name": tname, "reason": "too_far", "distance": round(dist, 1)})
                 else:
                     valid.append(t)
             return {"ok": True, "valid": valid, "departed": departed}
         except Exception as exc:
             return {"ok": True, "valid": list(targets or []), "departed": [], "error": str(exc)}
+
+    def _is_conversation_started(self, active_sim, target_inst, si=None):
+        """Returns True only when TS4 confirms both Sims are actively in conversation (not still walking over)."""
+        if not IN_TS4 or active_sim is None or target_inst is None:
+            return False
+        try:
+            p = target_inst.position
+            a = active_sim.position
+            dist = math.hypot(float(p.x - a.x), float(p.z - a.z))
+        except Exception:
+            dist = 99.0
+
+        in_same_group = False
+        try:
+            if hasattr(active_sim, "is_in_group_with"):
+                in_same_group = bool(active_sim.is_in_group_with(target_inst))
+            elif hasattr(active_sim, "get_groups_for_sim_gen"):
+                for g in active_sim.get_groups_for_sim_gen():
+                    if target_inst in g:
+                        in_same_group = True
+                        break
+        except Exception:
+            in_same_group = False
+
+        cur_si = si if si is not None else self._find_active_chat_si(active_sim, target_inst)
+        if in_same_group and dist <= 5.5:
+            if cur_si is None or not bool(getattr(cur_si, "is_finishing", False)):
+                return True
+
+        if cur_si is not None:
+            is_running = bool(getattr(cur_si, "running", False)) or ("RUNNING" in str(getattr(cur_si, "pipeline_progress", "")).upper())
+            not_finishing = not bool(getattr(cur_si, "is_finishing", False))
+            if is_running and not_finishing and (in_same_group or dist <= 5.5):
+                return True
+
+        return False
+
+    def begin_approach(self, sim_id, target_name=""):
+        """Queues sim_Chat on active_sim and starts tracking until TS4 confirms the conversation started or failed."""
+        if not IN_TS4:
+            self._pending_approach = None
+            return {"ok": True, "approachId": "demo_now", "status": "started", "distance": 2.0}
+        try:
+            import sims4.resources
+            from interactions.context import InteractionContext, QueueInsertStrategy
+            from interactions.priority import Priority
+
+            client = services.client_manager().get_first_client()
+            if client is None or client.active_sim is None:
+                self._pending_approach = None
+                return {"ok": False, "status": "failed", "reasonCode": "active_missing", "reasonText": "Активный персонаж недоступен."}
+
+            active_sim = client.active_sim
+            target_inst = self._find_sim_instance(sim_id)
+            tname = target_name or (getattr(target_inst, "first_name", "Персонаж") if target_inst is not None else "Персонаж")
+            if target_inst is None:
+                self._pending_approach = None
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "reasonCode": "target_left_lot",
+                    "reasonText": "{} уже ушёл(ла) с участка.".format(tname),
+                }
+
+            try:
+                p = target_inst.position
+                a = active_sim.position
+                dist = round(math.hypot(float(p.x - a.x), float(p.z - a.z)), 1)
+            except Exception:
+                dist = 0.0
+
+            existing_si = self._find_active_chat_si(active_sim, target_inst)
+            if self._is_conversation_started(active_sim, target_inst, existing_si):
+                self._pending_approach = None
+                self._last_action_debug = {"action": "approach", "status": "started_immediately", "distance": dist}
+                return {"ok": True, "approachId": "immediate", "status": "started", "distance": dist}
+
+            si = None
+            if existing_si is not None and not bool(getattr(existing_si, "is_finishing", False)):
+                si = existing_si
+            else:
+                chat_aff = self._resolve_social_affordances().get("chat")
+                if chat_aff is None:
+                    affordance_mgr = services.get_instance_manager(sims4.resources.Types.INTERACTION)
+                    chat_aff = affordance_mgr.get(sims4.resources.get_resource_key(13998, sims4.resources.Types.INTERACTION))
+                if chat_aff is None:
+                    self._pending_approach = None
+                    return {"ok": False, "status": "failed", "reasonCode": "push_failed", "reasonText": "Не найдено взаимодействие разговора."}
+
+                ctx = InteractionContext(
+                    active_sim,
+                    InteractionContext.SOURCE_SCRIPT_WITH_USER_INTENT,
+                    Priority.High,
+                    insert_strategy=QueueInsertStrategy.NEXT,
+                )
+                res = active_sim.push_super_affordance(chat_aff, target_inst, ctx)
+                si = getattr(res, "interaction", None)
+                if si is None:
+                    exec_res = getattr(res, "execute_result", None)
+                    si = getattr(exec_res, "interaction", None) if exec_res is not None else None
+                if si is None:
+                    si = self._find_active_chat_si(active_sim, target_inst)
+
+                if not bool(res) and si is None:
+                    self._pending_approach = None
+                    self._last_action_debug = {"action": "approach", "status": "push_failed", "res": str(res)}
+                    return {
+                        "ok": False,
+                        "status": "failed",
+                        "reasonCode": "push_failed",
+                        "reasonText": "Не удалось поставить разговор с {} в очередь.".format(tname),
+                    }
+
+            self._approach_seq += 1
+            approach_id = "ap_{}".format(self._approach_seq)
+            with self._lock:
+                self._pending_approach = {
+                    "id": approach_id,
+                    "simId": str(sim_id),
+                    "targetName": tname,
+                    "si": si,
+                    "createdAt": time.time(),
+                    "status": "approaching",
+                    "distance": dist,
+                    "reasonCode": None,
+                    "reasonText": None,
+                }
+            self._last_action_debug = {"action": "approach", "status": "approaching", "id": approach_id, "distance": dist}
+            return {"ok": True, "approachId": approach_id, "status": "approaching", "distance": dist}
+        except Exception as exc:
+            self._pending_approach = None
+            self._last_action_debug = {"action": "approach", "error": str(exc)}
+            return {"ok": False, "status": "failed", "reasonCode": "error", "reasonText": "Не удалось начать подход к собеседнику."}
+
+    def poll_pending_approach(self):
+        """Main-thread observer for pending approach: confirms conversation start or exact TS4 failure/cancellation reason."""
+        if not IN_TS4:
+            return
+        with self._lock:
+            ap = self._pending_approach
+            if ap is None or ap["status"] in ("started", "failed"):
+                return
+        try:
+            client = services.client_manager().get_first_client()
+            active_sim = client.active_sim if client is not None else None
+            if active_sim is None:
+                with self._lock:
+                    if self._pending_approach is ap:
+                        ap["status"] = "failed"
+                        ap["reasonCode"] = "active_missing"
+                        ap["reasonText"] = "Активный персонаж недоступен."
+                return
+
+            target_inst = self._find_sim_instance(ap["simId"])
+            if target_inst is None:
+                with self._lock:
+                    if self._pending_approach is ap:
+                        ap["status"] = "failed"
+                        ap["reasonCode"] = "target_left_lot"
+                        ap["reasonText"] = "{} ушёл(ла) с участка.".format(ap["targetName"])
+                self._last_action_debug = {"action": "approach", "status": "failed", "reason": "target_left_lot"}
+                return
+
+            try:
+                p = target_inst.position
+                a = active_sim.position
+                dist = round(math.hypot(float(p.x - a.x), float(p.z - a.z)), 1)
+                ap["distance"] = dist
+            except Exception:
+                pass
+
+            si = ap.get("si")
+            if self._is_conversation_started(active_sim, target_inst, si):
+                with self._lock:
+                    if self._pending_approach is ap:
+                        ap["status"] = "started"
+                self._last_action_debug = {"action": "approach", "status": "started", "distance": ap["distance"]}
+                return
+
+            if si is None:
+                si = self._find_active_chat_si(active_sim, target_inst)
+                ap["si"] = si
+
+            # Check if active_sim is currently playing a route failure interaction
+            has_route_fail = False
+            try:
+                live_list = list(getattr(active_sim, "si_state", [])) + list(getattr(active_sim, "queue", []))
+                for it in live_list:
+                    iname = (getattr(it, "__name__", "") or getattr(getattr(it, "affordance", None), "__name__", "")).lower()
+                    if "route_fail" in iname or "routefail" in iname:
+                        has_route_fail = True
+                        break
+            except Exception:
+                live_list = []
+
+            fin_type = str(getattr(si, "finishing_type", "")).upper() if si is not None else ""
+            user_canceled = (
+                bool(getattr(si, "has_been_user_canceled", False))
+                or bool(getattr(si, "user_canceled", False))
+                or ("USER_CANCEL" in fin_type)
+            ) if si is not None else False
+            trans_failed = (
+                bool(getattr(si, "transition_failed", False))
+                or ("TRANSITION_FAILURE" in fin_type)
+            ) if si is not None else False
+            target_deleted = ("TARGET_DELETED" in fin_type)
+            is_finishing = bool(getattr(si, "is_finishing", False)) if si is not None else False
+            is_exited = ("EXITED" in str(getattr(si, "pipeline_progress", "")).upper()) if si is not None else False
+            in_live = (si in live_list) if si is not None else False
+
+            if user_canceled:
+                ap["status"] = "failed"
+                ap["reasonCode"] = "user_cancel"
+                ap["reasonText"] = "Действие «Поговорить» отменено."
+                self._last_action_debug = {"action": "approach", "status": "failed", "reason": "user_cancel"}
+                return
+
+            if trans_failed:
+                ap["status"] = "failed"
+                ap["reasonCode"] = "route_blocked"
+                ap["reasonText"] = "Путь к {} заблокирован — сим не смог подойти.".format(ap["targetName"])
+                self._last_action_debug = {"action": "approach", "status": "failed", "reason": "route_blocked"}
+                return
+
+            if target_deleted:
+                ap["status"] = "failed"
+                ap["reasonCode"] = "target_left_lot"
+                ap["reasonText"] = "{} ушёл(ла) с участка.".format(ap["targetName"])
+                self._last_action_debug = {"action": "approach", "status": "failed", "reason": "target_deleted"}
+                return
+
+            if is_finishing or is_exited or not in_live:
+                alt = self._find_active_chat_si(active_sim, target_inst)
+                if alt is not None and alt is not si and not bool(getattr(alt, "is_finishing", False)):
+                    ap["si"] = alt
+                    return
+                if has_route_fail:
+                    ap["status"] = "failed"
+                    ap["reasonCode"] = "route_blocked"
+                    ap["reasonText"] = "Путь к {} заблокирован — сим не смог подойти.".format(ap["targetName"])
+                    self._last_action_debug = {"action": "approach", "status": "failed", "reason": "route_fail_si"}
+                    return
+                if time.time() - ap["createdAt"] >= 0.8:
+                    ap["status"] = "failed"
+                    if "FAILED_TESTS" in fin_type:
+                        ap["reasonCode"] = "failed_tests"
+                        ap["reasonText"] = "{} сейчас недоступен(на) для разговора.".format(ap["targetName"])
+                    else:
+                        ap["reasonCode"] = "cancelled"
+                        ap["reasonText"] = "Действие «Поговорить» отменено или прервано."
+                    self._last_action_debug = {"action": "approach", "status": "failed", "reason": ap["reasonCode"], "finType": fin_type}
+        except Exception as exc:
+            self._last_action_debug = {"action": "approach_poll_err", "error": str(exc)}
+
+    def get_approach_state(self):
+        with self._lock:
+            ap = self._pending_approach
+            if ap is None:
+                return None
+            return {
+                "id": ap["id"],
+                "simId": ap["simId"],
+                "targetName": ap["targetName"],
+                "status": ap["status"],
+                "distance": ap["distance"],
+                "reasonCode": ap["reasonCode"],
+                "reasonText": ap["reasonText"],
+            }
+
+    def cancel_approach(self, cancel_in_game=True):
+        with self._lock:
+            ap = self._pending_approach
+            self._pending_approach = None
+        if cancel_in_game and IN_TS4 and ap is not None:
+            si = ap.get("si")
+            if si is not None and hasattr(si, "cancel"):
+                try:
+                    from interactions.interaction_finisher import FinishingType
+                    si.cancel(FinishingType.USER_CANCEL, cancel_reason_msg="SimPulse cancel")
+                except Exception:
+                    pass
+        return {"ok": True}
+
+    def clear_approach(self, approach_id=None):
+        with self._lock:
+            if self._pending_approach is not None:
+                if approach_id is None or self._pending_approach.get("id") == approach_id:
+                    self._pending_approach = None
+        return {"ok": True}
 
     def ensure_sims_chatting(self, sim_id, force=False):
         """Brings active_sim and target_inst together into a shared TS4 SocialGroup (sim_Chat) so they face each other and do not wander off."""

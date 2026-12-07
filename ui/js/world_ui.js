@@ -44,7 +44,7 @@ window.SimPulseWorldUI = (function () {
           ${distLabel ? `<div style="font-size:9px;color:rgba(190,220,255,0.8);line-height:1;">${esc(distLabel)}</div>` : ''}
           <button class="sim-radial-close hit-target" data-act="sim-menu-close" title="Закрыть">✕</button>
         </div>
-        <button class="sim-petal primary hit-target" style="left:50%;top:11%;" data-act="sim-act-say">💬 Сказать</button>
+        <button class="sim-petal primary hit-target" style="left:50%;top:11%;" data-act="sim-act-say">💬 Поговорить</button>
         <button class="sim-petal hit-target" style="left:82%;top:27%;" data-act="sim-act-group">👥 Группа</button>
         <button class="sim-petal hit-target" style="left:88%;top:53%;" data-act="open-profile-sim" data-sim="${esc(sim.id)}">🧠 Память</button>
         <button class="sim-petal hit-target" style="left:77%;top:79%;" data-act="sim-act-bring-closer" data-sim="${esc(sim.id)}">📍 Ближе</button>
@@ -93,6 +93,14 @@ window.SimPulseWorldUI = (function () {
     const names = say.targets.map(t => t.name).join(', ');
     const text = say.text || '';
     const curTone = say.tone || 'friendly';
+    const primary = say.targets[0] || {};
+    const livePrimary = (app.state.game.contacts || []).find(c => c.id === primary.id) || primary;
+    const liveDist = (typeof livePrimary.distance === 'number') ? livePrimary.distance : null;
+    const subHint = say.restoredDraft
+      ? 'Черновик восстановлен · Enter — отправить, Shift+Enter — новая строка'
+      : (liveDist !== null && liveDist > 5.0
+        ? `Дистанция ${liveDist.toFixed(1)} м — сим подойдёт и начнёт разговор · Enter — отправить`
+        : 'Игра на паузе · Enter — отправить, Shift+Enter — новая строка');
     const tones = [
       { id: 'friendly', label: '😊 Дружелюбно' },
       { id: 'flirty',   label: '💘 Флирт' },
@@ -103,10 +111,10 @@ window.SimPulseWorldUI = (function () {
     return `
       <div style="padding:14px 16px;border-bottom:1px solid rgba(255,255,255,0.1);display:flex;align-items:center;justify-content:space-between;gap:10px;">
         <div style="display:flex;align-items:center;gap:10px;min-width:0;">
-          <div class="avatar sm">${I.avatarSvg(say.targets[0].name, say.targets[0].accent, say.targets[0].id)}</div>
+          <div class="avatar sm">${I.avatarSvg(primary.name, primary.accent, primary.id)}</div>
           <div style="min-width:0;">
-            <div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Сказать: ${esc(names)}</div>
-            <div style="font-size:10.5px;color:var(--text-dim);">Игра на паузе · Enter — отправить, Shift+Enter — новая строка</div>
+            <div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Поговорить: ${esc(names)}</div>
+            <div style="font-size:10.5px;color:var(--text-dim);">${esc(subHint)}</div>
           </div>
         </div>
         <button class="icon-btn" data-act="say-cancel">${I.NAV.close}</button>
@@ -704,10 +712,55 @@ window.SimPulseWorldUI = (function () {
       </div>`;
   }
 
+  function renderApproachBanner(app) {
+    const pa = app.ui.pendingApproach;
+    if (!pa) return '';
+    const distStr = (typeof pa.distance === 'number') ? `· ${pa.distance.toFixed(1)} м` : '';
+
+    if (pa.status === 'failed') {
+      return `
+        <div class="approach-banner failed hit-target">
+          <div class="approach-dot"></div>
+          <div class="approach-main">
+            <div class="approach-title">${esc(pa.failedReason || 'Не удалось начать разговор')}</div>
+            <div class="approach-draft">Черновик сохранён: «${esc(pa.text)}»</div>
+          </div>
+          <div class="approach-actions">
+            <button class="btn btn-sm btn-primary" data-act="approach-retry">Повторить</button>
+            <button class="icon-btn" data-act="approach-dismiss" title="Закрыть">${I.NAV.close}</button>
+          </div>
+        </div>`;
+    }
+
+    if (pa.status === 'sending') {
+      return `
+        <div class="approach-banner hit-target">
+          <div class="approach-dot"></div>
+          <div class="approach-main">
+            <div class="approach-title">Разговор начался · ${esc(pa.primaryName)}</div>
+            <div class="approach-draft">Отправляем: «${esc(pa.text)}»</div>
+          </div>
+        </div>`;
+    }
+
+    return `
+      <div class="approach-banner hit-target">
+        <div class="approach-dot"></div>
+        <div class="approach-main">
+          <div class="approach-title">Сим подходит… <span class="approach-dist" id="approach-dist-text">${esc(distStr)}</span></div>
+          <div class="approach-draft">${esc(pa.primaryName)} · «${esc(pa.text)}»</div>
+        </div>
+        <div class="approach-actions">
+          <button class="btn btn-sm" data-act="approach-cancel">Отмена</button>
+        </div>
+      </div>`;
+  }
+
   return {
     renderSimMenu,
     renderSayModal,
     renderBubbles,
+    renderApproachBanner,
     renderProfileModal,
     renderModSettingsPanel,
   };

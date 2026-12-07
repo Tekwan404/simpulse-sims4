@@ -45,6 +45,8 @@
       simMenuTarget: null,
       simMenuPreview: null,
       sayModal: null,
+      sayDrafts: {},
+      pendingApproach: null,
       profileModal: null,
       bubbles: [],
       toast: null,
@@ -483,25 +485,34 @@
       if (moved) B.syncHitRects();
     },
 
+    renderApproachBanner() {
+      const el = document.getElementById('approach-layer');
+      if (!el) return;
+      el.innerHTML = WorldUI.renderApproachBanner(this);
+      B.syncHitRects();
+    },
+
     checkDepartedDialogueTargets() {
       const contacts = this.state.game.contacts || [];
       if (!contacts.length) return;
 
+      // Radial menu stays open at any distance on the lot; close ONLY if target actually left the lot
       if (this.ui.simMenuTarget) {
         const cur = contacts.find(c => c.id === this.ui.simMenuTarget.id);
-        if (cur && (!cur.onLot || (typeof cur.distance === 'number' && cur.distance > 16))) {
+        if (cur && !cur.onLot) {
           const leftName = cur.name || this.ui.simMenuTarget.name;
           this.ui.simMenuTarget = null;
           this.renderSimMenu();
-          this.showToast('Разговор завершён', `${leftName} отошёл(ла) слишком далеко.`);
+          this.showToast('Разговор завершён', `${leftName} ушёл(ла) с участка.`);
         }
       }
 
-      if (this.ui.bubbles.length) {
+      // While Sim is approaching, never interfere with pending approach; clean up stale bubbles after conversation ends
+      if (this.ui.bubbles.length && !this.ui.pendingApproach) {
         let departedName = null;
         const kept = this.ui.bubbles.filter(b => {
           const cur = contacts.find(c => c.id === b.simId);
-          if (cur && (!cur.onLot || (typeof cur.distance === 'number' && cur.distance > 16))) {
+          if (cur && (!cur.onLot || (!cur.inChatGroup && typeof cur.distance === 'number' && cur.distance > 16))) {
             departedName = cur.name || b.simName;
             return false;
           }
@@ -612,6 +623,29 @@
           }
         }
 
+        // Observe pending Sim approach confirmation / cancellation from TS4 main thread
+        if (this.ui.pendingApproach && data.approach && data.approach.id === this.ui.pendingApproach.id) {
+          const pa = this.ui.pendingApproach;
+          const ap = data.approach;
+          if (ap.status === 'approaching') {
+            pa.distance = ap.distance;
+            const dEl = document.getElementById('approach-dist-text');
+            if (dEl && typeof ap.distance === 'number') {
+              dEl.textContent = `· ${ap.distance.toFixed(1)} м`;
+            }
+          } else if (ap.status === 'started' && !pa._dispatched) {
+            pa._dispatched = true;
+            pa.status = 'sending';
+            this.renderApproachBanner();
+            this.dispatchLotSay(pa.targets, pa.text, pa.topic, pa.tone, pa.id);
+          } else if (ap.status === 'failed' && pa.status !== 'failed') {
+            pa.status = 'failed';
+            pa.failedReason = ap.reasonText || 'Действие «Поговорить» отменено.';
+            this.renderApproachBanner();
+            try { B.apiPost('/api/lot/approach/clear', { approachId: pa.id }); } catch (e) {}
+          }
+        }
+
         // End on-lot dialogue if target Sim walked far away or left the lot
         this.checkDepartedDialogueTargets();
 
@@ -662,14 +696,36 @@
       this.renderSimMenu();
       this.ui.bubbles = [];
       this.renderBubbles();
-      this.ui.sayModal = { targets: targets || [], step: step || 'editor', text: '' };
+      const list = targets || [];
+      const primary = list[0] || null;
+      const savedDraft = primary ? this.ui.sayDrafts[primary.id] : null;
+      this.ui.sayModal = {
+        targets: list,
+        step: step || 'editor',
+        text: (savedDraft && savedDraft.text) ? savedDraft.text : '',
+        tone: (savedDraft && savedDraft.tone) ? savedDraft.tone : 'friendly',
+        topic: (savedDraft && savedDraft.topic) ? savedDraft.topic : '',
+        restoredDraft: !!(savedDraft && savedDraft.text),
+      };
       this.renderSayModal();
-      // Start in-game social chat immediately so Sims approach & face each other
-      try { B.apiPost('/api/lot/start_chat', { targets: targets || [] }); } catch (e) {}
+      // Queue real TS4 social interaction immediately on choosing "Поговорить"
+      try { B.apiPost('/api/lot/start_chat', { targets: list }); } catch (e) {}
       try { await B.apiPost('/api/game/pause', {}); } catch (e) {}
     },
 
     async closeSayModal(restoreSpeed) {
+      if (this.ui.sayModal) {
+        const ta = document.getElementById('say-textarea');
+        const curText = (ta ? ta.value : (this.ui.sayModal.text || '')).trim();
+        const primary = (this.ui.sayModal.targets || [])[0];
+        if (primary && curText) {
+          this.ui.sayDrafts[primary.id] = {
+            text: curText,
+            tone: this.ui.sayModal.tone || 'friendly',
+            topic: this.ui.sayModal.topic || '',
+          };
+        }
+      }
       this.ui.sayModal = null;
       this.renderSayModal();
       B.setInputFocus(false);
@@ -685,19 +741,115 @@
       const ta = document.getElementById('say-textarea');
       const text = (ta ? ta.value : say.text || '').trim();
       if (!text) return;
-      const targets = say.targets;
+      const targets = say.targets || [];
+      const primary = targets[0] || { id: '', name: 'Персонаж' };
+      const primaryId = primary.id || '';
+      const primaryName = primary.name || primary.firstName || 'Персонаж';
       const topic = say.topic || '';
       const tone = say.tone || 'friendly';
-      await this.closeSayModal(false);
+
+      // Always preserve draft until conversation is confirmed AND AI reply succeeds
+      if (primaryId) {
+        this.ui.sayDrafts[primaryId] = { text, tone, topic };
+      }
+
+      // Close modal and unpause game so the Sim actually walks over
+      await this.closeSayModal(true);
+
+      try {
+        const apRes = await B.apiPost('/api/lot/approach', { targets, text, topic, tone });
+        if (apRes && apRes.status === 'started') {
+          await this.dispatchLotSay(targets, text, topic, tone, null);
+        } else if (apRes && apRes.status === 'approaching') {
+          this.ui.pendingApproach = {
+            id: apRes.approachId,
+            targets,
+            primarySimId: primaryId,
+            primaryName,
+            text,
+            topic,
+            tone,
+            distance: apRes.distance,
+            status: 'approaching',
+            failedReason: null,
+            _dispatched: false,
+          };
+          this.renderApproachBanner();
+        } else {
+          this.ui.pendingApproach = {
+            id: 'fail_' + Date.now(),
+            targets,
+            primarySimId: primaryId,
+            primaryName,
+            text,
+            topic,
+            tone,
+            distance: null,
+            status: 'failed',
+            failedReason: (apRes && apRes.reasonText) || 'Не удалось начать разговор.',
+            _dispatched: false,
+          };
+          this.renderApproachBanner();
+        }
+      } catch (e) {
+        this.ui.pendingApproach = {
+          id: 'fail_' + Date.now(),
+          targets,
+          primarySimId: primaryId,
+          primaryName,
+          text,
+          topic,
+          tone,
+          distance: null,
+          status: 'failed',
+          failedReason: 'Нет связи с игрой — реплика сохранена в черновике.',
+          _dispatched: false,
+        };
+        this.renderApproachBanner();
+      }
+    },
+
+    async dispatchLotSay(targets, text, topic, tone, approachId) {
+      const primary = (targets && targets[0]) || { id: '', name: 'Персонаж' };
+      const primaryId = primary.id || '';
+      const primaryName = primary.name || primary.firstName || 'Персонаж';
       try {
         const res = await B.apiPost('/api/lot/say', { targets, text, topic, tone });
+        if (approachId) {
+          try { B.apiPost('/api/lot/approach/clear', { approachId }); } catch (e) {}
+        }
         if (res && res.ended) {
           this.ui.bubbles = [];
           this.renderBubbles();
-          this.showToast('Разговор завершён', res.error || 'Персонаж ушёл с участка.');
+          this.ui.pendingApproach = {
+            id: 'fail_' + Date.now(),
+            targets,
+            primarySimId: primaryId,
+            primaryName,
+            text,
+            topic,
+            tone,
+            status: 'failed',
+            failedReason: res.error || 'Персонаж ушёл с участка.',
+          };
+          this.renderApproachBanner();
         } else if (res && res.ok === false && res.error) {
-          this.showToast('SimPulse', res.error);
+          this.ui.pendingApproach = {
+            id: 'fail_' + Date.now(),
+            targets,
+            primarySimId: primaryId,
+            primaryName,
+            text,
+            topic,
+            tone,
+            status: 'failed',
+            failedReason: res.error,
+          };
+          this.renderApproachBanner();
         } else if (res && res.bubbles) {
+          if (primaryId) delete this.ui.sayDrafts[primaryId];
+          this.ui.pendingApproach = null;
+          this.renderApproachBanner();
           this.ui.bubbles = res.bubbles;
           this.renderBubbles();
           this.animateBubblesTypewriter(res.bubbles);
@@ -721,7 +873,20 @@
           }, dur);
         }
         await this.refreshState();
-      } catch (e) {}
+      } catch (e) {
+        this.ui.pendingApproach = {
+          id: 'fail_' + Date.now(),
+          targets,
+          primarySimId: primaryId,
+          primaryName,
+          text,
+          topic,
+          tone,
+          status: 'failed',
+          failedReason: 'Ошибка отправки реплики — черновик сохранён.',
+        };
+        this.renderApproachBanner();
+      }
     },
 
     async sendChat(threadId, opts) {
@@ -1463,6 +1628,27 @@
         break;
       case 'say-send':
         app.submitSayModal();
+        break;
+      case 'approach-cancel':
+        try { await B.apiPost('/api/lot/approach/cancel', {}); } catch (e) {}
+        app.ui.pendingApproach = null;
+        app.renderApproachBanner();
+        app.showToast('Подход отменён', 'Реплика сохранена в черновике — можно повторить.');
+        B.refocusGame();
+        break;
+      case 'approach-retry': {
+        const pa = app.ui.pendingApproach;
+        app.ui.pendingApproach = null;
+        app.renderApproachBanner();
+        if (pa && pa.targets && pa.targets.length) {
+          await app.openSayModal(pa.targets, 'editor');
+        }
+        break;
+      }
+      case 'approach-dismiss':
+        app.ui.pendingApproach = null;
+        app.renderApproachBanner();
+        B.refocusGame();
         break;
       // Speech Bubbles
       case 'bubble-dismiss': {
