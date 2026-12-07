@@ -36,6 +36,10 @@ _phone_hooked = False
 _native_sim_menu_bypass_until = 0.0
 _orig_generate_choices = None
 _sim_click_hooked = False
+_last_intercepted_sim_choice = None
+
+_orig_camera_update = None
+_camera_hooked = False
 
 
 def allow_native_phone_temporarily(seconds=10.0):
@@ -50,15 +54,72 @@ def allow_native_sim_menu_temporarily(seconds=10.0):
     _native_sim_menu_bypass_until = time.time() + float(seconds)
 
 
+def open_native_sim_menu(sim_id=None, seconds=10.0):
+    """Temporarily bypasses SimPulse sim-click hook AND immediately replays the native TS4 pie menu if cached."""
+    global _native_sim_menu_bypass_until, _last_intercepted_sim_choice
+    import time
+    _native_sim_menu_bypass_until = time.time() + float(seconds)
+    replayed = False
+    if IN_TS4 and _orig_generate_choices is not None and _last_intercepted_sim_choice is not None:
+        try:
+            saved_tid, saved_args, saved_kwargs = _last_intercepted_sim_choice
+            if sim_id is None or str(saved_tid) == str(sim_id):
+                _orig_generate_choices(*saved_args, **saved_kwargs)
+                replayed = True
+        except Exception:
+            replayed = False
+    return {"ok": True, "replayed": replayed}
+
+
+def hook_camera_updates(runtime):
+    """Hooks TS4 camera.update to track real-time 3D camera position & look-at target for bubble projection."""
+    global _orig_camera_update, _camera_hooked
+    if not IN_TS4 or _camera_hooked:
+        return False
+    try:
+        import functools
+        import camera as ts4_camera
+        orig = getattr(ts4_camera, "update", None)
+        if orig is None:
+            return False
+        _orig_camera_update = orig
+
+        @functools.wraps(orig)
+        def _simpulse_camera_update(*args, **kwargs):
+            res = _orig_camera_update(*args, **kwargs)
+            try:
+                cam_pos = kwargs.get("camera_position")
+                tgt_pos = kwargs.get("target_position")
+                if cam_pos is None:
+                    cam_pos = getattr(ts4_camera, "_camera_position", None)
+                if tgt_pos is None:
+                    tgt_pos = getattr(ts4_camera, "_target_position", None)
+                if cam_pos is not None and tgt_pos is not None:
+                    runtime.bridge.on_camera_updated(cam_pos, tgt_pos)
+            except Exception:
+                pass
+            return res
+
+        ts4_camera.update = _simpulse_camera_update
+        _camera_hooked = True
+        return True
+    except Exception:
+        return False
+
+
 def hook_sim_click(runtime):
-    """Hooks clicking another Sim in the 3D world to open the SimPulse Radial Menu directly (preserving exact TS4 signature)."""
-    global _orig_generate_choices, _sim_click_hooked
+    """Hooks clicking another Sim in the 3D world to open the SimPulse Radial Menu directly while never blocking ground/object clicks."""
+    global _orig_generate_choices, _sim_click_hooked, _last_intercepted_sim_choice
     if not IN_TS4 or _sim_click_hooked:
         return False
     try:
         import functools
         import time
         from server_commands import interaction_commands
+        try:
+            from server.pick_info import PickType
+        except Exception:
+            PickType = None
         orig = getattr(interaction_commands, "generate_choices", None)
         if orig is None:
             return False
@@ -66,18 +127,41 @@ def hook_sim_click(runtime):
 
         @functools.wraps(orig)
         def _simpulse_generate_choices(*args, **kwargs):
+            global _last_intercepted_sim_choice
             try:
-                if time.time() >= _native_sim_menu_bypass_until and not kwargs.get("shift", False):
+                pick_type = kwargs.get("pick_type") if "pick_type" in kwargs else (args[1] if len(args) > 1 else None)
+                is_world_sim_pick = True
+                if PickType is not None and pick_type is not None:
+                    try:
+                        pick_sim_val = getattr(PickType, "PICK_SIM", None)
+                        if pick_sim_val is not None:
+                            is_world_sim_pick = (pick_type == pick_sim_val or int(pick_type) == int(pick_sim_val))
+                    except Exception:
+                        pass
+
+                if is_world_sim_pick and time.time() >= _native_sim_menu_bypass_until and not kwargs.get("shift", False):
                     raw_tid = kwargs.get("target_id") if "target_id" in kwargs else (args[0] if len(args) > 0 else None)
                     if raw_tid is not None:
+                        raw_tid = getattr(raw_tid, "target_id", raw_tid)
                         client = services.client_manager().get_first_client()
                         active_id = client.active_sim_info.sim_id if (client and client.active_sim_info) else None
                         tid_int = int(raw_tid)
-                        if tid_int != active_id:
+                        if tid_int != 0 and tid_int != active_id:
                             obj = services.object_manager().get(tid_int)
+                            if obj is None:
+                                try:
+                                    si = services.sim_info_manager().get(tid_int)
+                                    if si is not None:
+                                        obj = si.get_sim_instance()
+                                except Exception:
+                                    obj = None
                             if obj is not None and getattr(obj, "is_sim", False):
+                                _last_intercepted_sim_choice = (tid_int, args, kwargs)
                                 runtime.bridge.on_sim_menu_triggered(obj)
                                 return True
+
+                # Non-Sim click (ground, object, active Sim, portrait, etc.): close SimPulse radial menu and pass straight to TS4!
+                runtime.store.push_event("close_sim_menu", {"reason": "world_click", "ts": time.time()})
             except Exception:
                 pass
             return _orig_generate_choices(*args, **kwargs)
@@ -163,6 +247,8 @@ class SimPulseRuntime(object):
                     break
                 job()
             self.bridge.poll_pending_approach()
+            self.bridge.poll_phone_call()
+            self.bridge.refresh_anchors()
             now = time.time()
             if now - self._last_snap_ts >= 0.5:
                 self._last_snap_ts = now
@@ -198,7 +284,9 @@ class SimPulseRuntime(object):
         inject_sim_affordance()
         hook_native_phone_button(self)
         hook_sim_click(self)
+        hook_camera_updates(self)
         self.bridge.refresh_snapshot()
+        self.bridge.refresh_anchors()
         self.backend_launcher.ensure_running(self.backend)
         self.launcher.launch()
         if IN_TS4:
@@ -207,7 +295,7 @@ class SimPulseRuntime(object):
                     alarms.cancel_alarm(self._alarm_handle)
                 self._alarm_handle = alarms.add_alarm(
                     self,
-                    clock.interval_in_real_seconds(0.25),
+                    clock.interval_in_real_seconds(0.12),
                     self._tick_main_thread,
                     repeating=True,
                 )

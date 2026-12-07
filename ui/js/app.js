@@ -44,11 +44,17 @@
       settingsOpen: false,
       simMenuTarget: null,
       simMenuPreview: null,
+      _simMenuOpenedAt: 0,
+      _simMenuClosedAt: 0,
+      _inputPauseActive: false,
+      _inputPauseSource: null,
+      _anchorPolling: false,
       sayModal: null,
       sayDrafts: {},
       pendingApproach: null,
       profileModal: null,
       bubbles: [],
+      _bubbleTimers: {},
       toast: null,
       toastTimer: null,
       // App sub-state
@@ -147,35 +153,142 @@
       el.innerHTML = '<div class="island-speaker"></div><div class="island-lens"></div>';
     },
 
-    animateBubblesTypewriter(bubbles) {
+    beginInputPause(source) {
+      if (this.ui._inputPauseActive) return;
+      this.ui._inputPauseActive = true;
+      this.ui._inputPauseSource = source || 'input';
+      try { B.apiPost('/api/game/pause', {}); } catch (e) {}
+    },
+
+    endInputPause() {
+      if (!this.ui._inputPauseActive) return;
+      this.ui._inputPauseActive = false;
+      this.ui._inputPauseSource = null;
+      try { B.apiPost('/api/game/restore_speed', {}); } catch (e) {}
+    },
+
+    openSimMenu(sim, eventTs) {
+      if (!sim) return;
+      if (this.ui.sayModal || this.ui.profileModal) return;
+      if (eventTs && (eventTs * 1000) < (this.ui._simMenuClosedAt - 50)) return;
+      this.ui.simMenuTarget = sim;
+      this.ui.simMenuPreview = null;
+      this.ui._simMenuOpenedAt = Date.now();
+      this.renderSimMenu();
+      B.setSimMenuOpen(true);
+      B.scheduleHitRectsSync();
+      B.refocusGame();
+    },
+
+    closeSimMenu(refocus) {
+      if (!this.ui.simMenuTarget && !this.ui.simMenuPreview) return;
+      this.ui.simMenuTarget = null;
+      this.ui.simMenuPreview = null;
+      this.ui._simMenuClosedAt = Date.now();
+      this.renderSimMenu();
+      B.setSimMenuOpen(false);
+      B.scheduleHitRectsSync();
+      if (refocus !== false) B.refocusGame();
+    },
+
+    startBubbleTypewriter(b) {
+      if (!b || b._typewriterStarted) return;
+      b._typewriterStarted = true;
+      const full = String(b.text || '');
       const animOn = this.state.settings.animations !== false;
-      if (!animOn || !bubbles || !bubbles.length) return;
+      if (!animOn || full.length <= 2) {
+        b._typedText = full;
+        b._typewriterDone = true;
+        const node = document.querySelector(`.bubble-text-content[data-bubble-id="${b.id}"]`);
+        if (node) node.textContent = full;
+        return;
+      }
       const speed = Math.max(0.5, Number(this.state.settings.textSpeed || 1.0));
-      const msPerChar = Math.max(10, Math.round(24 / speed));
+      const msPerChar = Math.max(12, Math.round(28 / speed));
+      b._typedText = '';
+      b._typewriterDone = false;
+      const initialNode = document.querySelector(`.bubble-text-content[data-bubble-id="${b.id}"]`);
+      if (initialNode) initialNode.textContent = '';
+      let pos = 0;
+      const step = () => {
+        if (!this.ui.bubbles.some(x => x.id === b.id)) return;
+        pos = Math.min(full.length, pos + 2);
+        b._typedText = full.slice(0, pos);
+        const node = document.querySelector(`.bubble-text-content[data-bubble-id="${b.id}"]`);
+        if (node) node.textContent = b._typedText;
+        if (pos < full.length) {
+          setTimeout(step, msPerChar);
+        } else {
+          b._typedText = full;
+          b._typewriterDone = true;
+          B.syncHitRects();
+        }
+      };
+      setTimeout(step, msPerChar);
+    },
+
+    animateBubblesTypewriter(bubbles) {
+      if (!bubbles || !bubbles.length) return;
       for (const b of bubbles) {
-        const full = String(b.text || '');
-        if (full.length <= 2) continue;
-        b._typedText = '';
-        let pos = 0;
-        const step = () => {
-          pos += 2;
-          b._typedText = full.slice(0, pos);
-          const node = document.querySelector(`.bubble-text-content[data-bubble-id="${b.id}"]`);
-          if (node) node.textContent = b._typedText;
-          if (pos < full.length && this.ui.bubbles.some(x => x.id === b.id)) {
-            setTimeout(step, msPerChar);
-          } else {
-            b._typedText = full;
+        this.startBubbleTypewriter(b);
+      }
+    },
+
+    upsertSpeechBubble(bubble) {
+      if (!bubble || !bubble.id) return;
+      const sid = String(bubble.simId || '');
+      // Replace any previous bubble belonging to the SAME Sim, while preserving all OTHER Sims' bubbles
+      for (const old of this.ui.bubbles) {
+        if (String(old.simId || '') === sid) {
+          if (this.ui._bubbleTimers[old.id]) {
+            clearTimeout(this.ui._bubbleTimers[old.id]);
+            delete this.ui._bubbleTimers[old.id];
           }
-        };
-        setTimeout(step, msPerChar);
+        }
+      }
+      this.ui.bubbles = this.ui.bubbles.filter(x => String(x.simId || '') !== sid);
+      this.ui.bubbles.push(bubble);
+      this.syncBubblesDom();
+
+      const baseDur = (this.state.settings.bubbleDuration || 7) * 1000;
+      const speed = Math.max(0.5, Number(this.state.settings.textSpeed || 1.0));
+      const estTypingMs = Math.ceil(String(bubble.text || '').length / 2) * Math.max(12, Math.round(28 / speed));
+      const totalDur = Math.max(baseDur, estTypingMs + 4200);
+      this.ui._bubbleTimers[bubble.id] = setTimeout(() => {
+        delete this.ui._bubbleTimers[bubble.id];
+        this.removeBubbleById(bubble.id);
+      }, totalDur);
+    },
+
+    removeBubbleById(id) {
+      if (this.ui._bubbleTimers[id]) {
+        clearTimeout(this.ui._bubbleTimers[id]);
+        delete this.ui._bubbleTimers[id];
+      }
+      const next = this.ui.bubbles.filter(b => b.id !== id);
+      if (next.length !== this.ui.bubbles.length) {
+        this.ui.bubbles = next;
+        this.syncBubblesDom();
+      }
+    },
+
+    clearAllBubbles() {
+      for (const id of Object.keys(this.ui._bubbleTimers || {})) {
+        clearTimeout(this.ui._bubbleTimers[id]);
+      }
+      this.ui._bubbleTimers = {};
+      if (this.ui.bubbles.length) {
+        this.ui.bubbles = [];
+        this.syncBubblesDom();
       }
     },
 
     updateViewportScale() {
+      const w = window.innerWidth || 1536;
       const h = window.innerHeight || 864;
       const scale = Math.max(0.75, Math.min(1.22, h / 864));
       document.documentElement.style.setProperty('--ui-scale', scale.toFixed(3));
+      try { B.apiPost('/api/viewport', { width: w, height: h }); } catch (e) {}
       B.syncHitRects();
     },
 
@@ -190,7 +303,7 @@
       const anchor = document.getElementById('phone-anchor');
       const btn = document.getElementById('hud-phone-btn');
       if (next) {
-        if (this.ui.simMenuTarget) { this.ui.simMenuTarget = null; this.renderSimMenu(); }
+        if (this.ui.simMenuTarget) { this.closeSimMenu(false); }
         this.ui.phoneSheet = null;
         this.ui.phoneStack = [{ screen: 'lock' }];
         anchor.classList.remove('closed');
@@ -210,6 +323,7 @@
           this.renderPhone();
         }
       } else {
+        this.endInputPause();
         this.ui.phoneSheet = null;
         this.ui.incomingCall = null;
         anchor.classList.add('closed');
@@ -217,8 +331,7 @@
         document.getElementById('phone-shell').classList.remove('landscape');
         B.refocusGame();
       }
-      setTimeout(() => B.syncHitRects(), 40);
-      setTimeout(() => B.syncHitRects(), 280);
+      B.scheduleHitRectsSync();
     },
 
     openApp(appId) {
@@ -416,7 +529,7 @@
     renderSimMenu() {
       const el = document.getElementById('sim-menu-layer');
       el.innerHTML = WorldUI.renderSimMenu(this);
-      B.syncHitRects();
+      B.scheduleHitRectsSync();
     },
 
     renderSayModal() {
@@ -425,7 +538,7 @@
       if (!this.ui.sayModal) {
         bg.classList.add('hidden');
         box.innerHTML = '';
-        B.syncHitRects();
+        B.scheduleHitRectsSync();
         return;
       }
       bg.classList.remove('hidden');
@@ -434,7 +547,7 @@
       if (ta) {
         setTimeout(() => { ta.focus(); B.setInputFocus(true); }, 30);
       }
-      B.syncHitRects();
+      B.scheduleHitRectsSync();
     },
 
     renderProfileModal() {
@@ -443,46 +556,136 @@
       if (!this.ui.profileModal) {
         bg.classList.add('hidden');
         box.innerHTML = '';
-        B.syncHitRects();
+        B.scheduleHitRectsSync();
         return;
       }
       bg.classList.remove('hidden');
       box.innerHTML = WorldUI.renderProfileModal(this);
-      B.syncHitRects();
+      B.scheduleHitRectsSync();
+    },
+
+    syncBubblesDom() {
+      const layer = document.getElementById('bubbles-layer');
+      if (!layer) return;
+      const bubbles = this.ui.bubbles || [];
+      const activeIds = new Set(bubbles.map(b => b.id));
+
+      // Remove only bubbles that are no longer active
+      for (const node of Array.from(layer.querySelectorAll('.speech-bubble'))) {
+        const bid = node.getAttribute('data-bubble-id');
+        if (!activeIds.has(bid)) {
+          node.remove();
+        }
+      }
+
+      // Append only brand-new bubbles (NEVER recreate existing DOM nodes!)
+      const newlyAdded = [];
+      for (const b of bubbles) {
+        const existing = layer.querySelector(`.speech-bubble[data-bubble-id="${b.id}"]`);
+        if (!existing) {
+          const coords = WorldUI.computeBubbleAnchor(this, b);
+          const wrap = document.createElement('div');
+          wrap.innerHTML = WorldUI.renderSingleBubbleHtml(this, b, coords).trim();
+          const el = wrap.firstElementChild;
+          if (el) {
+            layer.appendChild(el);
+            newlyAdded.push(b);
+          }
+        }
+      }
+
+      for (const b of newlyAdded) {
+        this.startBubbleTypewriter(b);
+      }
+      this.updateBubblePositions();
+      B.scheduleHitRectsSync();
     },
 
     renderBubbles() {
-      const el = document.getElementById('bubbles-layer');
-      el.innerHTML = WorldUI.renderBubbles(this);
-      B.syncHitRects();
+      this.syncBubblesDom();
     },
 
     updateBubblePositions() {
       const bubbles = this.ui.bubbles || [];
       if (!bubbles.length) return;
-      const contacts = this.state.game.contacts || [];
-      let moved = false;
-      bubbles.forEach((b, idx) => {
-        const node = document.querySelector(`.speech-bubble[data-bubble-id="${b.id}"]`);
-        if (!node) return;
-        const sim = contacts.find(c => c.id === b.simId);
-        let leftPct = sim ? (sim.screenX || 0.5) * 100 : 50;
-        let topPct = sim ? (sim.screenY || 0.36) * 100 : 36;
-        if (bubbles.length > 1) {
-          leftPct += (idx === 0 ? -13 : 13);
-          topPct += (idx === 0 ? 0 : 4);
+      const opacity = (this.state.settings && this.state.settings.bubbleOpacity) || 0.94;
+      const positions = bubbles.map(b => ({ b, pos: WorldUI.computeBubbleAnchor(this, b) }));
+
+      // Minimal pixel-aware separation nudge ONLY when two visible bubbles would actually overlap
+      const vw = Math.max(480, window.innerWidth || 1536);
+      const vh = Math.max(360, window.innerHeight || 864);
+      if (positions.length >= 2) {
+        for (let i = 0; i < positions.length; i++) {
+          for (let j = i + 1; j < positions.length; j++) {
+            const p1 = positions[i].pos;
+            const p2 = positions[j].pos;
+            const n1 = document.querySelector(`.speech-bubble[data-bubble-id="${positions[i].b.id}"]`);
+            const n2 = document.querySelector(`.speech-bubble[data-bubble-id="${positions[j].b.id}"]`);
+            const w1 = (n1 && n1.offsetWidth) || 260;
+            const w2 = (n2 && n2.offsetWidth) || 260;
+            const h1 = (n1 && n1.offsetHeight) || 120;
+            const h2 = (n2 && n2.offsetHeight) || 120;
+            const minSepX = Math.min(44, (((w1 + w2) / 2 + 14) / vw) * 100);
+            const minSepY = Math.min(28, (((h1 + h2) / 2 + 8) / vh) * 100);
+            const dx = p2.leftPct - p1.leftPct;
+            const dy = p2.topPct - p1.topPct;
+            if (Math.abs(dx) < minSepX && Math.abs(dy) < minSepY) {
+              const push = (minSepX - Math.abs(dx)) / 2 + 1.0;
+              const dir = dx >= 0 ? 1 : -1;
+              p1.leftPct = Math.max(12, Math.min(88, p1.leftPct - dir * push));
+              p2.leftPct = Math.max(12, Math.min(88, p2.leftPct + dir * push));
+            }
+          }
         }
-        leftPct = Math.max(16, Math.min(84, leftPct));
-        topPct = Math.max(18, Math.min(68, topPct));
-        const prevL = parseFloat(node.style.left || '50');
-        const prevT = parseFloat(node.style.top || '36');
-        if (Math.abs(leftPct - prevL) >= 2.0 || Math.abs(topPct - prevT) >= 2.0) {
-          node.style.left = leftPct + '%';
-          node.style.top = topPct + '%';
-          moved = true;
+      }
+
+      let syncNeeded = false;
+      for (const item of positions) {
+        const node = document.querySelector(`.speech-bubble[data-bubble-id="${item.b.id}"]`);
+        if (!node) continue;
+        const leftPct = item.pos.leftPct;
+        const topPct = item.pos.topPct;
+        const prevL = parseFloat(node.style.left || String(leftPct));
+        const prevT = parseFloat(node.style.top || String(topPct));
+        const dl = Math.abs(leftPct - prevL);
+        const dt = Math.abs(topPct - prevT);
+        if (dl >= 0.25 || dt >= 0.25) {
+          node.style.left = leftPct.toFixed(2) + '%';
+          node.style.top = topPct.toFixed(2) + '%';
+          if (dl >= 1.0 || dt >= 1.0) syncNeeded = true;
         }
-      });
-      if (moved) B.syncHitRects();
+        node.style.opacity = String(opacity);
+      }
+      if (syncNeeded) B.syncHitRects();
+    },
+
+    async refreshAnchors() {
+      if (this.ui._anchorPolling || !this.ui.bubbles.length) return;
+      this.ui._anchorPolling = true;
+      try {
+        const data = await B.apiGet('/api/anchors');
+        if (data && data.activeSim && this.state.game && this.state.game.activeSim) {
+          this.state.game.activeSim.screenX = data.activeSim.screenX;
+          this.state.game.activeSim.screenY = data.activeSim.screenY;
+          this.state.game.activeSim.onScreen = data.activeSim.onScreen;
+        }
+        if (data && data.contacts && this.state.game && Array.isArray(this.state.game.contacts)) {
+          for (const c of this.state.game.contacts) {
+            const a = data.contacts[String(c.id)];
+            if (a) {
+              c.screenX = a.screenX;
+              c.screenY = a.screenY;
+              c.onScreen = a.onScreen;
+              if (typeof a.distance === 'number') c.distance = a.distance;
+              if (typeof a.inChatGroup === 'boolean') c.inChatGroup = a.inChatGroup;
+            }
+          }
+        }
+        this.updateBubblePositions();
+      } catch (e) {
+      } finally {
+        this.ui._anchorPolling = false;
+      }
     },
 
     renderApproachBanner() {
@@ -501,26 +704,25 @@
         const cur = contacts.find(c => c.id === this.ui.simMenuTarget.id);
         if (cur && !cur.onLot) {
           const leftName = cur.name || this.ui.simMenuTarget.name;
-          this.ui.simMenuTarget = null;
-          this.renderSimMenu();
+          this.closeSimMenu(false);
           this.showToast('Разговор завершён', `${leftName} ушёл(ла) с участка.`);
         }
       }
 
-      // While Sim is approaching, never interfere with pending approach; clean up stale bubbles after conversation ends
+      // While Sim is approaching, never interfere with pending approach; clean up stale NPC bubbles after conversation ends
       if (this.ui.bubbles.length && !this.ui.pendingApproach) {
         let departedName = null;
-        const kept = this.ui.bubbles.filter(b => {
+        const toRemove = [];
+        for (const b of this.ui.bubbles) {
+          if (b.isSelf) continue;
           const cur = contacts.find(c => c.id === b.simId);
           if (cur && (!cur.onLot || (!cur.inChatGroup && typeof cur.distance === 'number' && cur.distance > 16))) {
             departedName = cur.name || b.simName;
-            return false;
+            toRemove.push(b.id);
           }
-          return true;
-        });
-        if (kept.length !== this.ui.bubbles.length) {
-          this.ui.bubbles = kept;
-          this.renderBubbles();
+        }
+        if (toRemove.length) {
+          for (const id of toRemove) this.removeBubbleById(id);
           if (departedName) {
             this.showToast('Разговор завершён', `${departedName} ушёл(ла) — разговор на участке завершён.`);
           }
@@ -588,13 +790,15 @@
             if (ev.type === 'toggle_phone') {
               this.togglePhone();
             } else if (ev.type === 'open_sim_menu' && ev.payload && ev.payload.sim) {
-              this.ui.bubbles = [];
-              this.renderBubbles();
-              this.ui.simMenuTarget = ev.payload.sim;
-              this.ui.simMenuPreview = null;
-              this.renderSimMenu();
+              this.openSimMenu(ev.payload.sim, ev.ts);
+            } else if (ev.type === 'close_sim_menu') {
+              if (this.ui.simMenuTarget && (!ev.ts || (ev.ts * 1000) >= (this.ui._simMenuOpenedAt - 50))) {
+                this.closeSimMenu(false);
+              }
             } else if (ev.type === 'incoming_call' && ev.payload && ev.payload.caller) {
-              this.triggerIncomingCall(ev.payload.caller);
+              const callerObj = Object.assign({}, ev.payload.caller);
+              if (ev.payload.greeting) callerObj._greeting = ev.payload.greeting;
+              this.triggerIncomingCall(callerObj);
             } else if (ev.type === 'autonomous_sms' && ev.payload) {
               S.msgRecv();
               this.showIsland('📩 ' + ev.payload.senderName, { duration: 3400 });
@@ -605,17 +809,10 @@
               if (this.ui.simMenuTarget || this.ui.sayModal) {
                 if (this.state.settings.topNotifications) this.showToast(b.simName, b.text);
               } else {
-                this.ui.bubbles.push(b);
-                this.renderBubbles();
-                this.animateBubblesTypewriter([b]);
+                this.upsertSpeechBubble(b);
                 if (this.state.settings.topNotifications) {
                   this.showToast(b.simName, b.text);
                 }
-                const dur = (this.state.settings.bubbleDuration || 7) * 1000;
-                setTimeout(() => {
-                  this.ui.bubbles = this.ui.bubbles.filter(x => x.id !== b.id);
-                  this.renderBubbles();
-                }, dur);
               }
             } else if (ev.type === 'toast' && ev.payload) {
               this.showToast(ev.payload.title || 'SimPulse', ev.payload.body || '');
@@ -646,11 +843,38 @@
           }
         }
 
+        // Observe TS4 phone call confirmation / cancellation / end
+        if (this.ui.activeCall && data.phoneCall && data.phoneCall.id === this.ui.activeCall.callId) {
+          const ac = this.ui.activeCall;
+          const pc = data.phoneCall;
+          if (pc.status === 'active' && ac.status === 'connecting') {
+            this.activatePhoneCallUI();
+          } else if (pc.status === 'failed' && ac.status !== 'failed') {
+            if (this.ui.activeCallTimer) { clearInterval(this.ui.activeCallTimer); this.ui.activeCallTimer = null; }
+            this.endInputPause();
+            ac.status = 'failed';
+            ac.statusText = pc.reasonText || 'Звонок не начался или был отменён.';
+            this.hideIsland();
+            this.renderIncomingCall();
+            this.showToast('Звонок не начался', ac.statusText);
+            try { B.apiPost('/api/call/clear', { callId: pc.id }); } catch (e) {}
+          } else if (pc.status === 'ended' && ac.status === 'active') {
+            if (this.ui.activeCallTimer) { clearInterval(this.ui.activeCallTimer); this.ui.activeCallTimer = null; }
+            this.endInputPause();
+            ac.status = 'ended';
+            ac.statusText = pc.reasonText || 'Звонок завершён в игре.';
+            this.hideIsland();
+            this.renderIncomingCall();
+            this.showToast('Звонок завершён', ac.statusText);
+            try { B.apiPost('/api/call/clear', { callId: pc.id }); } catch (e) {}
+          }
+        }
+
         // End on-lot dialogue if target Sim walked far away or left the lot
         this.checkDepartedDialogueTargets();
 
-        // Update bubble coordinates in-place (NEVER destroy/recreate DOM on poll!)
-        if (this.ui.bubbles.length && !isTyping) {
+        // Update bubble coordinates in-place (NEVER destroy/recreate DOM or skip while typing!)
+        if (this.ui.bubbles.length) {
           this.updateBubblePositions();
         }
       } catch (e) {
@@ -671,8 +895,7 @@
 
     openProfileModal(sim, opts) {
       const o = opts || {};
-      this.ui.simMenuTarget = null;
-      this.renderSimMenu();
+      this.closeSimMenu(false);
       this.ui.profileModal = {
         sim: sim || this.state.game.activeSim,
         tab: o.tab || 'thoughts',
@@ -692,10 +915,7 @@
     },
 
     async openSayModal(targets, step) {
-      this.ui.simMenuTarget = null;
-      this.renderSimMenu();
-      this.ui.bubbles = [];
-      this.renderBubbles();
+      this.closeSimMenu(false);
       const list = targets || [];
       const primary = list[0] || null;
       const savedDraft = primary ? this.ui.sayDrafts[primary.id] : null;
@@ -708,9 +928,7 @@
         restoredDraft: !!(savedDraft && savedDraft.text),
       };
       this.renderSayModal();
-      // Queue real TS4 social interaction immediately on choosing "Поговорить"
-      try { B.apiPost('/api/lot/start_chat', { targets: list }); } catch (e) {}
-      try { await B.apiPost('/api/game/pause', {}); } catch (e) {}
+      this.beginInputPause('say');
     },
 
     async closeSayModal(restoreSpeed) {
@@ -729,8 +947,8 @@
       this.ui.sayModal = null;
       this.renderSayModal();
       B.setInputFocus(false);
-      if (restoreSpeed) {
-        try { await B.apiPost('/api/game/restore_speed', {}); } catch (e) {}
+      if (restoreSpeed !== false) {
+        this.endInputPause();
       }
       B.refocusGame();
     },
@@ -813,14 +1031,29 @@
       const primary = (targets && targets[0]) || { id: '', name: 'Персонаж' };
       const primaryId = primary.id || '';
       const primaryName = primary.name || primary.firstName || 'Персонаж';
+
+      // Immediately show player's own spoken line in a dedicated bubble above activeSim!
+      const activeSim = (this.state.game && this.state.game.activeSim) || { id: 'active', name: 'Вы' };
+      const toneEmotion = { friendly: 'happy', flirty: 'flirty', funny: 'playful', serious: 'focused', conflict: 'angry' }[tone] || 'happy';
+      const selfBubble = {
+        id: 'b-self-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+        simId: String(activeSim.id || 'active'),
+        simName: activeSim.name || 'Вы',
+        isSelf: true,
+        emotion: toneEmotion,
+        text: text,
+        createdAt: Date.now(),
+      };
+      this.upsertSpeechBubble(selfBubble);
+      S.msgSend();
+
       try {
         const res = await B.apiPost('/api/lot/say', { targets, text, topic, tone });
         if (approachId) {
           try { B.apiPost('/api/lot/approach/clear', { approachId }); } catch (e) {}
         }
         if (res && res.ended) {
-          this.ui.bubbles = [];
-          this.renderBubbles();
+          this.clearAllBubbles();
           this.ui.pendingApproach = {
             id: 'fail_' + Date.now(),
             targets,
@@ -850,9 +1083,9 @@
           if (primaryId) delete this.ui.sayDrafts[primaryId];
           this.ui.pendingApproach = null;
           this.renderApproachBanner();
-          this.ui.bubbles = res.bubbles;
-          this.renderBubbles();
-          this.animateBubblesTypewriter(res.bubbles);
+          for (const b of res.bubbles) {
+            this.upsertSpeechBubble(b);
+          }
           S.msgRecv();
           const b0 = res.bubbles[0];
           if (b0 && this.state.settings.voiceEnabled) {
@@ -865,12 +1098,6 @@
           } else if (this.state.settings.topNotifications && b0) {
             this.showToast(b0.simName, b0.text);
           }
-          const dur = (this.state.settings.bubbleDuration || 7) * 1000;
-          const ids = new Set(res.bubbles.map(b => b.id));
-          setTimeout(() => {
-            this.ui.bubbles = this.ui.bubbles.filter(b => !ids.has(b.id));
-            this.renderBubbles();
-          }, dur);
         }
         await this.refreshState();
       } catch (e) {
@@ -896,6 +1123,9 @@
       const inp = document.getElementById('chat-input');
       const text = (o.text !== undefined ? o.text : (inp ? inp.value : this.ui.chatDrafts[threadId] || '')).trim();
       if (!text && !o.inviteCard && !o.attachment) return;
+
+      // Immediately resume game speed on send (even while AI is still generating reply!)
+      this.endInputPause();
 
       // Optimistic UI: clear input immediately & append user's bubble right away while AI thinks!
       const finalMsgText = text || (o.inviteCard ? 'Приглашаю тебя на участок!' : 'Отправлено фото');
@@ -975,11 +1205,46 @@
       this.renderPhone();
     },
 
+    activatePhoneCallUI() {
+      const ac = this.ui.activeCall;
+      if (!ac || ac.status === 'active') return;
+      ac.status = 'active';
+      ac.sec = 0;
+      ac.timerStr = '00:00';
+      const caller = ac.caller;
+      const greeting = ac.greeting || 'Алло! Привет, так рад(а), что ты взял(а) трубку. Как ты?';
+      if (!ac.lines || !ac.lines.length) {
+        ac.lines = [{ who: caller ? caller.name : 'Сим', text: greeting }];
+      }
+      if (this.ui.activeCallTimer) clearInterval(this.ui.activeCallTimer);
+      this.ui.activeCallTimer = setInterval(() => {
+        if (!this.ui.activeCall || this.ui.activeCall.status !== 'active') return;
+        this.ui.activeCall.sec += 1;
+        const m = Math.floor(this.ui.activeCall.sec / 60);
+        const s = this.ui.activeCall.sec % 60;
+        this.ui.activeCall.timerStr = `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+        const tEl = document.getElementById('call-timer-text');
+        if (tEl) tEl.textContent = this.ui.activeCall.timerStr;
+      }, 1000);
+      this.showIsland('📞 ' + (caller ? caller.name : 'Звонок'), { eq: true, sticky: true });
+      if (this.state.settings.voiceEnabled && ac.lines[0]) {
+        this.speakText(ac.lines[0].text, this.state.settings.selectedVoice);
+      }
+      this.renderIncomingCall();
+    },
+
     handleEscape() {
       if (this.ui.sayModal) { this.closeSayModal(true); return; }
       if (this.ui.profileModal) { this.ui.profileModal = null; this.renderProfileModal(); B.refocusGame(); return; }
-      if (this.ui.simMenuTarget) { this.ui.simMenuTarget = null; this.renderSimMenu(); B.refocusGame(); return; }
-      if (this.ui.incomingCall) { this.ui.incomingCall = null; this.renderIncomingCall(); return; }
+      if (this.ui.simMenuTarget) { this.closeSimMenu(true); return; }
+      if (this.ui.incomingCall) {
+        S.stopRingtone();
+        this.hideIsland();
+        this.ui.incomingCall = null;
+        this.renderIncomingCall();
+        try { B.apiPost('/api/call/decline', {}); } catch (e) {}
+        return;
+      }
       if (this.ui.phoneSheet) { this.ui.phoneSheet = null; this.renderPhoneSheet(); return; }
       if (this.ui.settingsOpen) { this.ui.settingsOpen = false; this.renderSettingsPanel(); B.refocusGame(); return; }
       if (this.ui.phoneOpen) { this.phoneBack(); }
@@ -999,6 +1264,10 @@
         app.ui.profileModal = null;
         app.renderProfileModal();
         B.refocusGame();
+      } else if (app.ui.simMenuTarget && !e.target.closest('.sim-radial-stage, .sim-menu-ring')) {
+        if (Date.now() - app.ui._simMenuOpenedAt > 120) {
+          app.closeSimMenu(false);
+        }
       }
       return;
     }
@@ -1267,10 +1536,8 @@
       case 'sim-act-bring-closer': {
         const sid = btn.getAttribute('data-sim');
         const res = await B.apiPost('/api/sim/bring_closer', { simId: sid });
-        app.ui.simMenuTarget = null;
-        app.renderSimMenu();
+        app.closeSimMenu(true);
         app.showToast('Разговор на участке', (res && res.message) || 'Персонаж приглашён ближе.');
-        B.refocusGame();
         break;
       }
       case 'sim-act-topic': {
@@ -1422,11 +1689,7 @@
         const sim = (app.state.game.contacts || []).find(c => c.id === sid);
         if (sim) {
           app.togglePhone(false);
-          app.ui.bubbles = [];
-          app.renderBubbles();
-          app.ui.simMenuTarget = sim;
-          app.ui.simMenuPreview = null;
-          app.renderSimMenu();
+          app.openSimMenu(sim);
         }
         break;
       }
@@ -1434,20 +1697,17 @@
         const sim = (app.state.game.contacts || []).find(c => c.onLot) || (app.state.game.contacts || [])[0];
         if (sim) {
           app.togglePhone(false);
-          app.ui.bubbles = [];
-          app.renderBubbles();
-          app.ui.simMenuTarget = sim;
-          app.ui.simMenuPreview = null;
-          app.renderSimMenu();
+          app.openSimMenu(sim);
         }
         break;
       }
       case 'sim-native-menu': {
-        app.ui.simMenuTarget = null;
-        app.renderSimMenu();
-        await B.apiPost('/api/game/native_sim_menu', {});
-        app.showToast('Обычное меню игры', 'Кликните по симу в течение 10 сек — откроется штатное меню The Sims 4.');
-        B.refocusGame();
+        const sid = btn.getAttribute('data-sim') || (app.ui.simMenuTarget && app.ui.simMenuTarget.id) || null;
+        app.closeSimMenu(true);
+        const res = await B.apiPost('/api/game/native_sim_menu', { simId: sid });
+        if (!res || !res.replayed) {
+          app.showToast('Обычное меню игры', 'Кликните по симу в течение 10 сек — откроется штатное меню The Sims 4.');
+        }
         break;
       }
       case 'open-profile-world':
@@ -1504,39 +1764,63 @@
         app.hideIsland();
         app.ui.incomingCall = null;
         app.renderIncomingCall();
+        try { await B.apiPost('/api/call/decline', {}); } catch (e) {}
         break;
       case 'call-accept': {
         S.stopRingtone();
         const caller = app.ui.incomingCall;
         app.ui.incomingCall = null;
+        // Accepting a call suspends/ends face-to-face UI
+        app.closeSimMenu(false);
+        app.clearAllBubbles();
+        if (app.ui.pendingApproach) {
+          app.ui.pendingApproach = null;
+          app.renderApproachBanner();
+        }
         app.ui.activeCall = {
+          callId: null,
           caller,
+          status: 'connecting',
+          statusText: 'Ожидание начала звонка в игре…',
           sec: 0,
           timerStr: '00:00',
-          lines: [{ who: caller ? caller.name : 'Сим', text: 'Алло! Привет, так рад(а), что ты взял(а) трубку. Как ты?' }],
+          greeting: (caller && caller._greeting) || '',
+          lines: [],
         };
-        if (app.ui.activeCallTimer) clearInterval(app.ui.activeCallTimer);
-        app.ui.activeCallTimer = setInterval(() => {
-          if (!app.ui.activeCall) return;
-          app.ui.activeCall.sec += 1;
-          const m = Math.floor(app.ui.activeCall.sec / 60);
-          const s = app.ui.activeCall.sec % 60;
-          app.ui.activeCall.timerStr = `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
-          const tEl = document.getElementById('call-timer-text');
-          if (tEl) tEl.textContent = app.ui.activeCall.timerStr;
-        }, 1000);
-        app.showIsland('📞 ' + (caller ? caller.name : 'Звонок'), { eq: true, sticky: true });
-        if (app.state.settings.voiceEnabled) {
-          app.speakText(app.ui.activeCall.lines[0].text, app.state.settings.selectedVoice);
-        }
+        app.showIsland('◌ Соединение…', { sticky: true });
         app.renderIncomingCall();
+        try {
+          const res = await B.apiPost('/api/call/accept', { caller });
+          if (!app.ui.activeCall) break;
+          if (res && res.status === 'active') {
+            app.ui.activeCall.callId = res.callId || null;
+            app.activatePhoneCallUI();
+          } else if (res && res.status === 'starting') {
+            app.ui.activeCall.callId = res.callId || null;
+          } else {
+            app.ui.activeCall.status = 'failed';
+            app.ui.activeCall.statusText = (res && res.reasonText) || 'Не удалось начать звонок в игре.';
+            app.hideIsland();
+            app.renderIncomingCall();
+            app.showToast('Звонок не начался', app.ui.activeCall.statusText);
+          }
+        } catch (e) {
+          if (app.ui.activeCall) {
+            app.ui.activeCall.status = 'failed';
+            app.ui.activeCall.statusText = 'Нет связи с игрой — звонок не начался.';
+            app.hideIsland();
+            app.renderIncomingCall();
+          }
+        }
         break;
       }
       case 'call-say': {
-        if (!app.ui.activeCall) break;
+        if (!app.ui.activeCall || app.ui.activeCall.status !== 'active') break;
         const inp = document.getElementById('call-reply-input');
         const txt = (inp ? inp.value : '').trim();
         if (!txt) break;
+        // Immediately resume game speed on send (even while AI prepares reply!)
+        app.endInputPause();
         const caller = app.ui.activeCall.caller;
         app.ui.activeCall.lines.push({ who: app.state.game.activeSim.firstName || 'Вы', text: txt });
         app.renderIncomingCall();
@@ -1555,12 +1839,25 @@
         }
         break;
       }
-      case 'call-hangup':
+      case 'call-hangup': {
+        app.endInputPause();
         if (app.ui.activeCallTimer) { clearInterval(app.ui.activeCallTimer); app.ui.activeCallTimer = null; }
         app.ui.activeCall = null;
         app.hideIsland();
         app.renderIncomingCall();
+        try { await B.apiPost('/api/call/end', {}); } catch (e) {}
         break;
+      }
+      case 'call-close-ended': {
+        app.endInputPause();
+        if (app.ui.activeCallTimer) { clearInterval(app.ui.activeCallTimer); app.ui.activeCallTimer = null; }
+        const cid = app.ui.activeCall && app.ui.activeCall.callId;
+        app.ui.activeCall = null;
+        app.hideIsland();
+        app.renderIncomingCall();
+        try { await B.apiPost('/api/call/clear', { callId: cid }); } catch (e) {}
+        break;
+      }
       case 'clear-history':
         await B.apiPost('/api/history/clear', {});
         await app.refreshState();
@@ -1572,19 +1869,13 @@
         if (first) {
           app.ui.settingsOpen = false;
           app.renderSettingsPanel();
-          app.ui.bubbles = [];
-          app.renderBubbles();
-          app.ui.simMenuTarget = first;
-          app.ui.simMenuPreview = null;
-          app.renderSimMenu();
+          app.openSimMenu(first);
         }
         break;
       }
       // Sim Menu & Say Modal
       case 'sim-menu-close':
-        app.ui.simMenuTarget = null;
-        app.renderSimMenu();
-        B.refocusGame();
+        app.closeSimMenu(true);
         break;
       case 'sim-menu-preview-back':
         app.ui.simMenuPreview = null;
@@ -1619,8 +1910,15 @@
         break;
       case 'say-tone':
         if (app.ui.sayModal) {
-          app.ui.sayModal.tone = btn.getAttribute('data-val');
-          app.renderSayModal();
+          const newTone = btn.getAttribute('data-val');
+          app.ui.sayModal.tone = newTone;
+          // Update active chip styling IN-PLACE without destroying/recreating #say-textarea!
+          const box = document.getElementById('say-modal');
+          if (box) {
+            for (const ch of box.querySelectorAll('[data-act="say-tone"]')) {
+              ch.classList.toggle('btn-primary', ch.getAttribute('data-val') === newTone);
+            }
+          }
         }
         break;
       case 'say-cancel':
@@ -1653,8 +1951,7 @@
       // Speech Bubbles
       case 'bubble-dismiss': {
         const bid = btn.getAttribute('data-id');
-        app.ui.bubbles = app.ui.bubbles.filter(b => b.id !== bid);
-        app.renderBubbles();
+        app.removeBubbleById(bid);
         break;
       }
       case 'bubble-followup': {
@@ -1908,6 +2205,30 @@
     }
   });
 
+  // Pause-while-typing for all dialogue inputs (say-textarea, chat-input, call-reply-input, etc.)
+  const DIALOGUE_INPUT_IDS = new Set([
+    'say-textarea', 'chat-input', 'call-reply-input',
+    'feed-post-text', 'feed-comment-input', 'room-msg-input'
+  ]);
+  document.addEventListener('focusin', (e) => {
+    const el = e.target;
+    if (el && el.id && DIALOGUE_INPUT_IDS.has(el.id)) {
+      app.beginInputPause(el.id);
+    }
+  });
+  document.addEventListener('focusout', (e) => {
+    const el = e.target;
+    if (!el || !el.id || !DIALOGUE_INPUT_IDS.has(el.id)) return;
+    // Stay paused while sayModal itself remains open (clicking tone buttons etc.)
+    if (el.id === 'say-textarea' && app.ui.sayModal) return;
+    setTimeout(() => {
+      const ae = document.activeElement;
+      if (ae && ae.id && DIALOGUE_INPUT_IDS.has(ae.id)) return;
+      if (app.ui.sayModal) return;
+      app.endInputPause();
+    }, 60);
+  });
+
   // Keyboard shortcuts (Enter / Shift+Enter / Escape)
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
@@ -1921,6 +2242,10 @@
     } else if (e.target && e.target.id === 'chat-input' && e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       app.sendChat(e.target.getAttribute('data-thread'));
+    } else if (e.target && e.target.id === 'call-reply-input' && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      const sendBtn = document.querySelector('[data-act="call-say"]');
+      if (sendBtn) sendBtn.click();
     }
   });
 
@@ -1938,8 +2263,7 @@
   document.getElementById('hud-settings-btn').addEventListener('click', async () => {
     app.ui.settingsOpen = !app.ui.settingsOpen;
     if (app.ui.settingsOpen && app.ui.simMenuTarget) {
-      app.ui.simMenuTarget = null;
-      app.renderSimMenu();
+      app.closeSimMenu(false);
     }
     app.renderSettingsPanel();
     if (app.ui.settingsOpen) {
@@ -1957,10 +2281,15 @@
     if (app.ui.phoneOpen) app.phoneGoHome();
   });
 
-  // Host messages (Escape, Viewport resize)
+  // Host messages (Escape, Viewport resize, Outside radial menu click)
   B.onHostMessage((msg) => {
     if (msg === 'KEY:Escape') app.handleEscape();
     else if (msg.startsWith('VIEWPORT:')) app.updateViewportScale();
+    else if (msg === 'WORLD_CLICK_OUTSIDE') {
+      if (app.ui.simMenuTarget && (Date.now() - app.ui._simMenuOpenedAt > 140)) {
+        app.closeSimMenu(false);
+      }
+    }
   });
 
   window.addEventListener('resize', () => app.updateViewportScale());
@@ -1984,17 +2313,15 @@
     }
   });
 
-  // Init + responsive polling (600ms, guarded against overlap; event-driven hit-rects)
+  // Init + responsive polling (600ms state, 120ms lightweight anchors when bubbles visible, periodic hit-rect sync)
   app.applySettingsToDOM();
   app.updateViewportScale();
   app.refreshState();
   setInterval(() => app.refreshState(), 600);
+  setInterval(() => app.refreshAnchors(), 120);
   setInterval(() => {
-    const activeTag = (document.activeElement && document.activeElement.tagName) || '';
-    if (activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
-      B.syncHitRects();
-    }
-  }, 2500);
+    B.syncHitRects();
+  }, 1500);
   setInterval(() => {
     let changed = false;
     for (const t of (app.state.timers || [])) {

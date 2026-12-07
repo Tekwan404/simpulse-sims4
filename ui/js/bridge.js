@@ -28,6 +28,7 @@ window.SimPulseBridge = (function () {
   // Send visible interactive bounding rects to C# host for SetWindowRgn hit-testing
   let _rectRaf = null;
   let _lastRectsPayload = null;
+  const _syncTimers = [];
   function syncHitRects() {
     if (!hasHost) return;
     if (_rectRaf) return;
@@ -38,32 +39,36 @@ window.SimPulseBridge = (function () {
       const parts = [];
       for (const el of els) {
         if (el.classList.contains('hidden')) continue;
+        if (el.closest('.hidden') || el.closest('.closed')) continue;
         const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none' || parseFloat(style.opacity) < 0.05) {
+        if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') {
           continue;
         }
         const r = el.getBoundingClientRect();
         if (r.width < 4 || r.height < 4) continue;
         let shape = 'R';
-        let padL = 2, padT = 2, padR = 2, padB = 2;
-        if (el.classList.contains('sim-radial-hub') || el.classList.contains('hud-settings-btn')) {
+        let padL = 4, padT = 4, padR = 4, padB = 4;
+        if (el.classList.contains('sim-radial-hub')) {
           shape = 'E';
-          padL = padT = padR = padB = 3;
+          padL = padT = padR = padB = 10;
+        } else if (el.classList.contains('hud-settings-btn')) {
+          shape = 'E';
+          padL = padT = padR = padB = 4;
         } else if (el.classList.contains('sim-radial-close')) {
           shape = 'E';
-          padL = padT = padR = padB = 2;
+          padL = padT = padR = padB = 6;
         } else if (el.classList.contains('sim-petal')) {
           shape = 'P';
-          padL = padT = padR = padB = 3;
+          padL = padT = padR = padB = 8;
         } else if (el.classList.contains('modal-backdrop')) {
           shape = 'F';
           padL = padT = padR = padB = 0;
         } else if (el.classList.contains('speech-bubble')) {
           shape = 'R';
-          padL = 8; padR = 8; padT = 28; padB = 12;
+          padL = 12; padR = 12; padT = 32; padB = 18;
         } else if (el.classList.contains('phone-shell')) {
           shape = 'R';
-          padL = padT = padR = padB = 4;
+          padL = padT = padR = padB = 6;
         }
         const l = Math.max(0, Math.floor(((r.left - padL) * dpr) / 2) * 2);
         const t = Math.max(0, Math.floor(((r.top - padT) * dpr) / 2) * 2);
@@ -77,6 +82,19 @@ window.SimPulseBridge = (function () {
         postHost('RECTS:' + payload);
       }
     });
+  }
+
+  function scheduleHitRectsSync() {
+    syncHitRects();
+    if (!hasHost) return;
+    while (_syncTimers.length) clearTimeout(_syncTimers.pop());
+    _syncTimers.push(setTimeout(() => syncHitRects(), 60));
+    _syncTimers.push(setTimeout(() => syncHitRects(), 210));
+    _syncTimers.push(setTimeout(() => syncHitRects(), 380));
+  }
+
+  function setSimMenuOpen(isOpen) {
+    postHost(isOpen ? 'SIM_MENU_OPEN:1' : 'SIM_MENU_OPEN:0');
   }
 
   function setInputFocus(active) {
@@ -123,6 +141,8 @@ window.SimPulseBridge = (function () {
     apiGet,
     apiPost,
     syncHitRects,
+    scheduleHitRectsSync,
+    setSimMenuOpen,
     setInputFocus,
     refocusGame,
     requestCapture,

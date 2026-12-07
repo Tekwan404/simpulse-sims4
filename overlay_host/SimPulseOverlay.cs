@@ -30,7 +30,12 @@ namespace SimPulseOverlay
         private WebView2 _webView;
         private IntPtr _targetHwnd = IntPtr.Zero;
         private System.Windows.Forms.Timer _syncTimer;
+        private System.Windows.Forms.Timer _clickWatchTimer;
         private string _lastRectsKey = "";
+        private readonly List<HitRect> _currentHitRects = new List<HitRect>();
+        private bool _simMenuOpen = false;
+        private bool _lbtnWasDown = false;
+        private bool _rbtnWasDown = false;
         private bool _overlayVisible = true;
         private Rectangle _lastClientRect = Rectangle.Empty;
         private bool _webViewReady = false;
@@ -43,6 +48,8 @@ namespace SimPulseOverlay
         // Win32 Constants
         private const int WS_EX_TOOLWINDOW = 0x00000080;
         private const int RGN_OR = 2;
+        private const int SW_HIDE = 0;
+        private const int SW_SHOWNOACTIVATE = 4;
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_SHOWWINDOW = 0x0040;
         private const uint GA_ROOT = 2;
@@ -101,6 +108,15 @@ namespace SimPulseOverlay
 
         [DllImport("user32.dll")]
         private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
@@ -224,6 +240,7 @@ namespace SimPulseOverlay
                 _webView.CoreWebView2.Settings.IsZoomControlEnabled = false;
 
                 _webView.CoreWebView2.WebMessageReceived += CoreWebView2_WebMessageReceived;
+                _webView.CoreWebView2.NavigationCompleted += CoreWebView2_NavigationCompleted;
                 _webViewReady = true;
 
                 _webView.CoreWebView2.Navigate(_uiUrl);
@@ -234,6 +251,10 @@ namespace SimPulseOverlay
                     _syncTimer = new System.Windows.Forms.Timer { Interval = 150 };
                     _syncTimer.Tick += SyncTimer_Tick;
                     _syncTimer.Start();
+
+                    // Active ONLY while radial Sim menu is open: detects clicks outside menu rects on first click
+                    _clickWatchTimer = new System.Windows.Forms.Timer { Interval = 40 };
+                    _clickWatchTimer.Tick += ClickWatchTimer_Tick;
                 }
             }
             catch (Exception ex)
@@ -242,13 +263,96 @@ namespace SimPulseOverlay
             }
         }
 
+        private void CoreWebView2_NavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (_webViewReady && _webView.CoreWebView2 != null)
+            {
+                int w = _lastClientRect.Width > 0 ? _lastClientRect.Width : this.Width;
+                int h = _lastClientRect.Height > 0 ? _lastClientRect.Height : this.Height;
+                if (w > 200 && h > 150)
+                {
+                    try { _webView.CoreWebView2.PostWebMessageAsString("VIEWPORT:" + w + "x" + h); } catch { }
+                }
+            }
+        }
+
         private void OverlayForm_FormClosing(object sender, FormClosingEventArgs e)
         {
             _shuttingDown = true;
+            if (_clickWatchTimer != null)
+            {
+                _clickWatchTimer.Stop();
+                _clickWatchTimer.Dispose();
+            }
             if (_syncTimer != null)
             {
                 _syncTimer.Stop();
                 _syncTimer.Dispose();
+            }
+        }
+
+        private void SetOverlayVisibleNoActivate(bool visible)
+        {
+            if (!this.IsHandleCreated) return;
+            if (visible)
+            {
+                if (!_overlayVisible)
+                {
+                    ShowWindow(this.Handle, SW_SHOWNOACTIVATE);
+                    SetWindowPos(this.Handle, HWND_TOPMOST, this.Left, this.Top, this.Width, this.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    _overlayVisible = true;
+                }
+            }
+            else
+            {
+                if (_overlayVisible)
+                {
+                    ShowWindow(this.Handle, SW_HIDE);
+                    _overlayVisible = false;
+                }
+            }
+        }
+
+        private bool IsClientPointInHitRects(int x, int y)
+        {
+            for (int i = 0; i < _currentHitRects.Count; i++)
+            {
+                HitRect r = _currentHitRects[i];
+                if (x >= r.Left && x <= r.Right && y >= r.Top && y <= r.Bottom)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void ClickWatchTimer_Tick(object sender, EventArgs e)
+        {
+            if (_shuttingDown || !_simMenuOpen || !_overlayVisible || _standalone) return;
+            bool lDown = (GetAsyncKeyState(0x01) & 0x8000) != 0;
+            bool rDown = (GetAsyncKeyState(0x02) & 0x8000) != 0;
+            bool clicked = (lDown && !_lbtnWasDown) || (rDown && !_rbtnWasDown);
+            _lbtnWasDown = lDown;
+            _rbtnWasDown = rDown;
+
+            if (!clicked) return;
+
+            POINT screenPt;
+            if (!GetCursorPos(out screenPt)) return;
+
+            if (_lastClientRect != Rectangle.Empty && !_lastClientRect.Contains(screenPt.X, screenPt.Y))
+            {
+                return;
+            }
+
+            POINT clientPt = screenPt;
+            ScreenToClient(this.Handle, ref clientPt);
+            if (!IsClientPointInHitRects(clientPt.X, clientPt.Y))
+            {
+                if (_webViewReady && _webView.CoreWebView2 != null)
+                {
+                    try { _webView.CoreWebView2.PostWebMessageAsString("WORLD_CLICK_OUTSIDE"); } catch { }
+                }
             }
         }
 
@@ -259,6 +363,7 @@ namespace SimPulseOverlay
             _lastRectsKey = body;
 
             IntPtr combined = CreateRectRgn(0, 0, 0, 0);
+            _currentHitRects.Clear();
             int count = 0;
 
             if (!string.IsNullOrWhiteSpace(body))
@@ -305,6 +410,7 @@ namespace SimPulseOverlay
                             }
                             CombineRgn(combined, combined, part, RGN_OR);
                             DeleteObject(part);
+                            _currentHitRects.Add(new HitRect { Left = l, Top = t, Right = r, Bottom = b });
                             count++;
                         }
                     }
@@ -324,6 +430,18 @@ namespace SimPulseOverlay
                 if (msg.StartsWith("RECTS:"))
                 {
                     ApplyWindowRegion(msg.Substring(6));
+                }
+                else if (msg == "SIM_MENU_OPEN:1")
+                {
+                    _simMenuOpen = true;
+                    _lbtnWasDown = (GetAsyncKeyState(0x01) & 0x8000) != 0;
+                    _rbtnWasDown = (GetAsyncKeyState(0x02) & 0x8000) != 0;
+                    if (_clickWatchTimer != null && !_standalone) _clickWatchTimer.Start();
+                }
+                else if (msg == "SIM_MENU_OPEN:0")
+                {
+                    _simMenuOpen = false;
+                    if (_clickWatchTimer != null) _clickWatchTimer.Stop();
                 }
                 else if (msg == "FOCUS_OVERLAY")
                 {
@@ -456,7 +574,7 @@ namespace SimPulseOverlay
                         }
                         catch { this.Close(); return; }
                     }
-                    if (_overlayVisible) { this.Hide(); _overlayVisible = false; }
+                    if (_overlayVisible) { SetOverlayVisibleNoActivate(false); }
                     return;
                 }
             }
@@ -469,11 +587,7 @@ namespace SimPulseOverlay
             if (minimized)
             {
                 _hideMissCount = 10;
-                if (_overlayVisible)
-                {
-                    this.Hide();
-                    _overlayVisible = false;
-                }
+                SetOverlayVisibleNoActivate(false);
                 return;
             }
 
@@ -481,20 +595,14 @@ namespace SimPulseOverlay
             if (related)
             {
                 _hideMissCount = 0;
-                if (!_overlayVisible)
-                {
-                    this.Show();
-                    SetWindowPos(this.Handle, HWND_TOPMOST, this.Left, this.Top, this.Width, this.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    _overlayVisible = true;
-                }
+                SetOverlayVisibleNoActivate(true);
             }
             else
             {
                 _hideMissCount++;
-                if (_hideMissCount >= 4 && _overlayVisible)
+                if (_hideMissCount >= 6 && _overlayVisible)
                 {
-                    this.Hide();
-                    _overlayVisible = false;
+                    SetOverlayVisibleNoActivate(false);
                     return;
                 }
             }

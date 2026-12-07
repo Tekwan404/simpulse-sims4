@@ -741,6 +741,30 @@ input, textarea {
   font-size: 9.5px;
   font-weight: 600;
 }
+.call-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.call-status-pill.connecting {
+  background: rgba(91, 155, 255, 0.2);
+  border: 1px solid rgba(130, 185, 255, 0.45);
+  color: #cfe3ff;
+}
+.call-status-pill.failed {
+  background: rgba(255, 92, 114, 0.2);
+  border: 1px solid rgba(255, 92, 114, 0.45);
+  color: #ffb3be;
+}
+.call-status-pill.ended {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: var(--text-dim);
+}
 
 /* Cards & Rows */
 .card {
@@ -1196,7 +1220,7 @@ input, textarea {
   width: 348px;
   height: 316px;
   pointer-events: none;
-  animation: fadeScaleIn var(--anim-fast) var(--ease-spring);
+  animation: fadeScaleCentered var(--anim-fast) var(--ease-spring);
 }
 .sim-radial-hub {
   position: absolute;
@@ -1391,7 +1415,7 @@ input, textarea {
   border: 1px solid rgba(140, 190, 255, 0.3);
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
   backdrop-filter: none;
-  animation: fadeScaleIn var(--anim-fast) var(--ease-spring);
+  animation: fadeScaleCentered var(--anim-fast) var(--ease-spring);
 }
 .sim-menu-center {
   display: flex;
@@ -1528,8 +1552,20 @@ input, textarea {
   max-width: 280px;
   min-width: 170px;
   transform: translate(-50%, -100%);
-  transition: left 200ms ease, top 200ms ease, opacity var(--anim-med) ease;
+  transition: left 140ms linear, top 140ms linear, opacity var(--anim-med) ease;
   animation: bubblePop var(--anim-med) var(--ease-spring);
+}
+.speech-bubble.self-bubble {
+  z-index: 46;
+}
+.speech-bubble.self-bubble .bubble-speaker-pill {
+  background: linear-gradient(135deg, rgba(46, 98, 210, 0.95), rgba(84, 72, 200, 0.95));
+  border-color: rgba(170, 210, 255, 0.6);
+  color: #ffffff;
+}
+.speech-bubble.self-bubble .bubble-body {
+  border-color: rgba(110, 175, 255, 0.58);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.52), 0 0 18px rgba(91, 155, 255, 0.26);
 }
 body[data-bubble-size="small"] .speech-bubble { max-width: 220px; font-size: 11.5px; }
 body[data-bubble-size="medium"] .speech-bubble { max-width: 285px; font-size: 13px; }
@@ -1684,6 +1720,10 @@ body[data-bubble-size="large"] .speech-bubble { max-width: 355px; font-size: 15p
 @keyframes fadeScaleIn {
   from { opacity: 0; transform: scale(0.93); }
   to { opacity: 1; transform: scale(1); }
+}
+@keyframes fadeScaleCentered {
+  from { opacity: 0; transform: translate(-50%, -50%) scale(0.95); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
 }
 @keyframes appExpand {
   from { opacity: 0.2; transform: scale(0.84); border-radius: 26px; }

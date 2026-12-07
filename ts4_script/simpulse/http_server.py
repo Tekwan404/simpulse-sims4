@@ -196,9 +196,14 @@ class SimPulseHTTPServer(object):
                             "promises": bk["promises"] or [],
                             "bank": parent.store.data.get("bank", {}),
                             "approach": parent.bridge.get_approach_state(),
+                            "phoneCall": parent.bridge.get_phone_call_state(),
                             "events": parent.store.pop_events(),
                         }
                     self._send_json(payload)
+                    return
+
+                if path == "/api/anchors":
+                    self._send_json(parent.bridge.get_anchors())
                     return
 
                 if path == "/api/memory":
@@ -562,12 +567,41 @@ class SimPulseHTTPServer(object):
                     return
 
                 if path == "/api/game/native_sim_menu":
+                    res = {"ok": True, "replayed": False}
                     try:
-                        from simpulse import allow_native_sim_menu_temporarily
-                        allow_native_sim_menu_temporarily(10.0)
+                        from simpulse import open_native_sim_menu
+                        sid = body.get("simId")
+                        res = parent._run_on_main(lambda s=sid: open_native_sim_menu(s, 10.0)) or res
                     except Exception:
                         pass
-                    self._send_json({"ok": True})
+                    self._send_json(res)
+                    return
+
+                if path == "/api/viewport":
+                    res = parent.bridge.set_viewport(body.get("width"), body.get("height"))
+                    self._send_json(res or {"ok": False})
+                    return
+
+                if path == "/api/call/accept":
+                    caller = body.get("caller") or {}
+                    res = parent._run_on_main(lambda c=caller: parent.bridge.begin_phone_call(c))
+                    self._send_json(res or {"ok": False, "status": "failed", "reasonCode": "error", "reasonText": "Не удалось запустить звонок."})
+                    return
+
+                if path == "/api/call/decline":
+                    res = parent._run_on_main(parent.bridge.decline_phone_call)
+                    self._send_json(res or {"ok": True, "faceToFacePreserved": True})
+                    return
+
+                if path == "/api/call/end":
+                    res = parent._run_on_main(lambda: parent.bridge.end_phone_call(cancel_in_game=True))
+                    self._send_json(res or {"ok": True})
+                    return
+
+                if path == "/api/call/clear":
+                    cid = body.get("callId")
+                    res = parent._run_on_main(lambda c=cid: parent.bridge.clear_phone_call(c))
+                    self._send_json(res or {"ok": True})
                     return
 
                 if path == "/api/game/pause":

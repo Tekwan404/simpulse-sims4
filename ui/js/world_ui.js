@@ -51,7 +51,7 @@ window.SimPulseWorldUI = (function () {
         <button class="sim-petal hit-target" style="left:50%;top:90%;" data-act="sim-act-read-thoughts">✨ Мысли</button>
         <button class="sim-petal hit-target" style="left:23%;top:79%;" data-act="sim-act-topic" data-topic="Личные чувства и отношения">🎯 Тема</button>
         <button class="sim-petal hit-target" style="left:12%;top:53%;" data-act="sim-act-topic" data-topic="Планы на вечер и новости города">💭 Обсудить</button>
-        <button class="sim-petal hit-target" style="left:18%;top:27%;" data-act="sim-native-menu" title="Открыть обычное меню игры">⚙ Игра</button>
+        <button class="sim-petal hit-target" style="left:18%;top:27%;" data-act="sim-native-menu" data-sim="${esc(sim.id)}" title="Открыть обычное меню игры">⚙ Игра</button>
       </div>`;
   }
 
@@ -136,57 +136,68 @@ window.SimPulseWorldUI = (function () {
   }
 
   // ==================== SPEECH BUBBLES OVER SIMS ====================
+  function computeBubbleAnchor(app, b) {
+    const active = app.state.game && app.state.game.activeSim;
+    const contacts = (app.state.game && app.state.game.contacts) || [];
+    let sim = null;
+    if (b.isSelf || (active && String(active.id) === String(b.simId))) {
+      sim = active;
+    } else {
+      sim = contacts.find(c => String(c.id) === String(b.simId));
+    }
+    const defX = b.isSelf ? 0.36 : 0.62;
+    const defY = b.isSelf ? 0.44 : 0.40;
+    const sx = (sim && typeof sim.screenX === 'number') ? sim.screenX : defX;
+    const sy = (sim && typeof sim.screenY === 'number') ? sim.screenY : defY;
+    return {
+      leftPct: Math.max(12, Math.min(88, sx * 100)),
+      topPct: Math.max(16, Math.min(76, sy * 100)),
+      onScreen: sim ? (sim.onScreen !== false) : true,
+    };
+  }
+
+  function renderSingleBubbleHtml(app, b, coords) {
+    const opacity = (app.state.settings && app.state.settings.bubbleOpacity) || 0.94;
+    const pos = coords || computeBubbleAnchor(app, b);
+    const isSelf = !!b.isSelf;
+
+    const actionLabels = {
+      hug: '🤗 Обнимает',
+      flirt: '💘 Флиртует',
+      joke: '😄 Шутит',
+      argue: '⚡ Спорит',
+      compliment: '✨ Комплимент',
+      come_closer: '📍 Подходит ближе',
+    };
+    const actTag = !isSelf && b.action && actionLabels[b.action] ? ` · ${actionLabels[b.action]}` : '';
+    const fTag = !isSelf && b.friendshipDelta ? ` · ${b.friendshipDelta > 0 ? '💚+' : '💔'}${b.friendshipDelta}` : '';
+    const rTag = !isSelf && b.romanceDelta ? ` · 💗${b.romanceDelta > 0 ? '+' : ''}${b.romanceDelta}` : '';
+    const fups = (!isSelf && Array.isArray(b.followUps)) ? b.followUps.slice(0, 2) : [];
+    const floatDelta = (!isSelf && (b.friendshipDelta || b.romanceDelta))
+      ? `<div class="bubble-float-delta">${b.friendshipDelta ? (b.friendshipDelta > 0 ? '💚 +' + b.friendshipDelta + ' Дружба' : '💔 ' + b.friendshipDelta) : ''}${b.romanceDelta ? ' 💗 +' + b.romanceDelta : ''}</div>`
+      : '';
+    const shownText = (b._typedText !== undefined) ? b._typedText : b.text;
+
+    return `
+      <div class="speech-bubble ${isSelf ? 'self-bubble' : ''} hit-target" data-bubble-id="${esc(b.id)}" data-sim-id="${esc(b.simId)}" data-emotion="${esc(b.emotion || 'happy')}" style="left:${pos.leftPct.toFixed(2)}%;top:${pos.topPct.toFixed(2)}%;opacity:${opacity};">
+        ${floatDelta}
+        <div class="bubble-speaker-pill">${esc(b.simName)}${actTag}${fTag}${rTag}</div>
+        <div class="bubble-body">
+          <div class="bubble-text-content" data-bubble-id="${esc(b.id)}">${esc(shownText)}</div>
+          <div class="bubble-actions">
+            ${fups.map(f => `<button class="quick-chip" data-act="bubble-followup" data-sim="${esc(b.simId)}" data-text="${esc(f)}">${esc(f)}</button>`).join('')}
+            ${!isSelf ? `<button class="quick-chip" data-act="bubble-continue" data-sim="${esc(b.simId)}">Ответить</button>` : ''}
+            <button class="quick-chip" data-act="bubble-dismiss" data-id="${esc(b.id)}">✕</button>
+          </div>
+          <div class="bubble-tail"></div>
+        </div>
+      </div>`;
+  }
+
   function renderBubbles(app) {
     const bubbles = app.ui.bubbles || [];
     if (!bubbles.length) return '';
-    const opacity = (app.state.settings && app.state.settings.bubbleOpacity) || 0.94;
-    const contacts = app.state.game.contacts || [];
-
-    return bubbles.map((b, idx) => {
-      const sim = contacts.find(c => c.id === b.simId);
-      let leftPct = sim ? (sim.screenX || 0.5) * 100 : 50;
-      let topPct = sim ? (sim.screenY || 0.36) * 100 : 36;
-
-      // Separate two adjacent bubbles cleanly and clamp inside viewport edges
-      if (bubbles.length > 1) {
-        leftPct += (idx === 0 ? -13 : 13);
-        topPct += (idx === 0 ? 0 : 4);
-      }
-      leftPct = Math.max(16, Math.min(84, leftPct));
-      topPct = Math.max(18, Math.min(68, topPct));
-
-      const actionLabels = {
-        hug: '🤗 Обнимает',
-        flirt: '💘 Флиртует',
-        joke: '😄 Шутит',
-        argue: '⚡ Спорит',
-        compliment: '✨ Комплимент',
-        come_closer: '📍 Подходит ближе',
-      };
-      const actTag = b.action && actionLabels[b.action] ? ` · ${actionLabels[b.action]}` : '';
-      const fTag = b.friendshipDelta ? ` · ${b.friendshipDelta > 0 ? '💚+' : '💔'}${b.friendshipDelta}` : '';
-      const rTag = b.romanceDelta ? ` · 💗${b.romanceDelta > 0 ? '+' : ''}${b.romanceDelta}` : '';
-      const fups = Array.isArray(b.followUps) ? b.followUps.slice(0, 2) : [];
-      const floatDelta = (b.friendshipDelta || b.romanceDelta)
-        ? `<div class="bubble-float-delta">${b.friendshipDelta ? (b.friendshipDelta > 0 ? '💚 +' + b.friendshipDelta + ' Дружба' : '💔 ' + b.friendshipDelta) : ''}${b.romanceDelta ? ' 💗 +' + b.romanceDelta : ''}</div>`
-        : '';
-      const shownText = (b._typedText !== undefined) ? b._typedText : b.text;
-
-      return `
-        <div class="speech-bubble hit-target" data-bubble-id="${esc(b.id)}" data-emotion="${esc(b.emotion || 'happy')}" style="left:${leftPct}%;top:${topPct}%;opacity:${opacity};">
-          ${floatDelta}
-          <div class="bubble-speaker-pill">${esc(b.simName)}${actTag}${fTag}${rTag}</div>
-          <div class="bubble-body">
-            <div class="bubble-text-content" data-bubble-id="${esc(b.id)}">${esc(shownText)}</div>
-            <div class="bubble-actions">
-              ${fups.map(f => `<button class="quick-chip" data-act="bubble-followup" data-sim="${esc(b.simId)}" data-text="${esc(f)}">${esc(f)}</button>`).join('')}
-              <button class="quick-chip" data-act="bubble-continue" data-sim="${esc(b.simId)}">Ответить</button>
-              <button class="quick-chip" data-act="bubble-dismiss" data-id="${esc(b.id)}">✕</button>
-            </div>
-            <div class="bubble-tail"></div>
-          </div>
-        </div>`;
-    }).join('');
+    return bubbles.map(b => renderSingleBubbleHtml(app, b)).join('');
   }
 
   // ==================== PROFILE, RELATIONSHIPS & MEMORY WINDOW (575 x 700) ====================
@@ -760,6 +771,8 @@ window.SimPulseWorldUI = (function () {
     renderSimMenu,
     renderSayModal,
     renderBubbles,
+    renderSingleBubbleHtml,
+    computeBubbleAnchor,
     renderApproachBanner,
     renderProfileModal,
     renderModSettingsPanel,

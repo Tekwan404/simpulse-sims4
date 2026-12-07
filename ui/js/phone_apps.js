@@ -881,10 +881,42 @@ window.SimPulsePhoneApps = (function () {
   function renderIncomingCall(caller, activeCall) {
     const c = caller || { name: 'Елена Соколова', accent: '#ec6b8a' };
     if (activeCall) {
+      const status = activeCall.status || 'connecting';
       const msgs = activeCall.lines || [];
+
+      if (status === 'connecting') {
+        return `
+          <div style="width:100%;text-align:center;">
+            <div class="call-status-pill connecting" style="margin-bottom:10px;">◌ Соединение…</div>
+            <div class="avatar xl" style="margin:0 auto 12px;width:82px;height:82px;border:2px solid #5b9bff;">${I.avatarSvg(c.name, c.accent, c.id)}</div>
+            <div style="font-size:18px;font-weight:700;">${esc(c.name)}</div>
+            <div style="font-size:11.5px;color:var(--text-dim);margin-top:6px;">${esc(activeCall.statusText || 'Ожидание начала звонка в игре…')}</div>
+          </div>
+          <div style="width:100%;display:flex;flex-direction:column;gap:8px;">
+            <button class="btn btn-danger" style="width:100%;" data-act="call-hangup">Отменить звонок</button>
+          </div>`;
+      }
+
+      if (status === 'failed' || status === 'ended') {
+        const isFail = status === 'failed';
+        return `
+          <div style="width:100%;text-align:center;">
+            <div class="call-status-pill ${isFail ? 'failed' : 'ended'}" style="margin-bottom:10px;">${isFail ? '✕ Звонок не начался' : '● Звонок завершён'}</div>
+            <div class="avatar lg" style="margin:0 auto 8px;opacity:0.85;">${I.avatarSvg(c.name, c.accent, c.id)}</div>
+            <div style="font-size:16px;font-weight:700;">${esc(c.name)}</div>
+            <div style="font-size:11.5px;color:${isFail ? '#ffb3be' : 'var(--text-dim)'};margin-top:6px;">${esc(activeCall.statusText || (isFail ? 'Действие звонка не стартовало или было отменено.' : 'Разговор по телефону завершён.'))}</div>
+          </div>
+          <div style="width:100%;flex:1;overflow-y:auto;margin:10px 0;display:flex;flex-direction:column;gap:6px;">
+            ${msgs.map(m => `<div class="card" style="padding:7px 9px;font-size:11.5px;text-align:left;opacity:0.85;"><b>${esc(m.who)}:</b> ${esc(m.text)}</div>`).join('')}
+          </div>
+          <div style="width:100%;">
+            <button class="btn btn-primary" style="width:100%;" data-act="call-close-ended">Закрыть</button>
+          </div>`;
+      }
+
       return `
         <div style="width:100%;text-align:center;">
-          <div class="live-pill" style="margin-bottom:8px;">● Идёт разговор · <span id="call-timer-text">${esc(activeCall.timerStr || '00:01')}</span></div>
+          <div class="live-pill" style="margin-bottom:8px;">● Идёт разговор · <span id="call-timer-text">${esc(activeCall.timerStr || '00:00')}</span></div>
           <div class="avatar lg" style="margin:0 auto 8px;border:2px solid #3ddc97;">${I.avatarSvg(c.name, c.accent, c.id)}</div>
           <div style="font-size:16px;font-weight:700;">${esc(c.name)}</div>
         </div>

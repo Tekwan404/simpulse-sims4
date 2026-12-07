@@ -42,9 +42,16 @@ class GameBridge(object):
         self._saved_speed = None
         self._lock = threading.RLock()
         self._action_cache = None
+        self._phone_call_affordances = None
         self._last_action_debug = {}
         self._pending_approach = None
         self._approach_seq = 0
+        self._active_phone_call = None
+        self._call_seq = 0
+        self._camera_pos = None
+        self._camera_target = None
+        self._viewport_aspect = 16.0 / 9.0
+        self._anchors_cache = None
         self._cached_snapshot = self._demo_snapshot()
 
     def _demo_snapshot(self):
@@ -75,6 +82,9 @@ class GameBridge(object):
                 "traits": ["Творческая", "Дружелюбная", "Любительница природы"],
                 "bio": "Любит вечерние прогулки по Виллоу Крик, фотографирует город и всегда на связи с друзьями.",
                 "accent": "#5b8def",
+                "screenX": 0.36,
+                "screenY": 0.44,
+                "onScreen": True,
             },
             "contacts": [
                 {
@@ -90,8 +100,9 @@ class GameBridge(object):
                     "traits": ["Весёлая", "Меломанка", "Добрая"],
                     "bio": "Обожает уютные кофейни, музыку и спонтанные встречи.",
                     "accent": "#ec6b8a",
-                    "screenX": 0.44,
-                    "screenY": 0.38,
+                    "screenX": 0.60,
+                    "screenY": 0.40,
+                    "onScreen": True,
                 },
                 {
                     "id": "demo_mark",
@@ -106,8 +117,9 @@ class GameBridge(object):
                     "traits": ["Самоуверенный", "Мастер на все руки", "Гурман"],
                     "bio": "Строит веранды, готовит отличный эспрессо и знает всех в районе.",
                     "accent": "#46b99c",
-                    "screenX": 0.62,
-                    "screenY": 0.41,
+                    "screenX": 0.72,
+                    "screenY": 0.42,
+                    "onScreen": True,
                 },
                 {
                     "id": "demo_alisa",
@@ -122,6 +134,7 @@ class GameBridge(object):
                     "accent": "#9b72f2",
                     "screenX": 0.50,
                     "screenY": 0.36,
+                    "onScreen": False,
                 },
                 {
                     "id": "demo_timur",
@@ -136,6 +149,7 @@ class GameBridge(object):
                     "accent": "#f0a24b",
                     "screenX": 0.55,
                     "screenY": 0.37,
+                    "onScreen": False,
                 },
             ],
         }
@@ -271,22 +285,265 @@ class GameBridge(object):
             pass
         return out
 
-    def _estimate_screen_anchor(self, sim_inst, active_inst, index):
-        # Smooth relative projection estimate based on Sim 3D position vs Active Sim
+    def set_viewport(self, width, height):
+        try:
+            w = float(width or 0)
+            h = float(height or 0)
+            if w > 100.0 and h > 100.0:
+                aspect = max(0.8, min(3.5, w / h))
+                with self._lock:
+                    self._viewport_aspect = aspect
+                return {"ok": True, "aspect": round(aspect, 4)}
+        except Exception:
+            pass
+        return {"ok": False}
+
+    def on_camera_updated(self, camera_pos, target_pos):
+        try:
+            c = None
+            t = None
+            if camera_pos is not None:
+                c = (float(camera_pos.x), float(camera_pos.y), float(camera_pos.z))
+            if target_pos is not None:
+                t = (float(target_pos.x), float(target_pos.y), float(target_pos.z))
+            if c is not None and t is not None:
+                with self._lock:
+                    self._camera_pos = c
+                    self._camera_target = t
+        except Exception:
+            pass
+
+    def _read_camera_vectors(self):
+        with self._lock:
+            c = self._camera_pos
+            t = self._camera_target
+        if IN_TS4:
+            try:
+                import camera as ts4_camera
+                cp = getattr(ts4_camera, "_camera_position", None)
+                tp = getattr(ts4_camera, "_target_position", None)
+                if cp is not None and tp is not None:
+                    c = (float(cp.x), float(cp.y), float(cp.z))
+                    t = (float(tp.x), float(tp.y), float(tp.z))
+                    with self._lock:
+                        self._camera_pos = c
+                        self._camera_target = t
+            except Exception:
+                pass
+        return c, t
+
+    def _sim_head_height(self, sim_info):
+        try:
+            age = str(getattr(sim_info, "age", "")).upper()
+            if "TODDLER" in age or "INFANT" in age:
+                return 1.15
+            if "CHILD" in age:
+                return 1.45
+        except Exception:
+            pass
+        return 2.05
+
+    def _project_world_to_screen(self, sim_inst, sim_info=None, active_inst=None, index=0, is_active=False):
+        """Projects a Sim's 3D head position into normalized viewport coords (0..1, 0..1) using TS4 Right-Handed Y-Up camera."""
+        if sim_inst is not None:
+            try:
+                p = sim_inst.position
+                head_h = self._sim_head_height(sim_info or getattr(sim_inst, "sim_info", None))
+                px, py, pz = float(p.x), float(p.y) + head_h, float(p.z)
+                cam_pos, cam_tgt = self._read_camera_vectors()
+                if cam_pos is not None and cam_tgt is not None:
+                    fx = cam_tgt[0] - cam_pos[0]
+                    fy = cam_tgt[1] - cam_pos[1]
+                    fz = cam_tgt[2] - cam_pos[2]
+                    flen = math.sqrt(fx * fx + fy * fy + fz * fz)
+                    if flen > 1e-4:
+                        fx /= flen
+                        fy /= flen
+                        fz /= flen
+                        # Right-handed Y-up: R = normalize(F x (0, 1, 0)) = (-fz, 0, fx)
+                        rx = -fz
+                        ry = 0.0
+                        rz = fx
+                        rlen = math.sqrt(rx * rx + rz * rz)
+                        if rlen > 1e-4:
+                            rx /= rlen
+                            rz /= rlen
+                        else:
+                            rx, ry, rz = 1.0, 0.0, 0.0
+                        # True camera up: U = R x F
+                        ux = ry * fz - rz * fy
+                        uy = rz * fx - rx * fz
+                        uz = rx * fy - ry * fx
+
+                        dx = px - cam_pos[0]
+                        dy = py - cam_pos[1]
+                        dz = pz - cam_pos[2]
+
+                        z_cam = dx * fx + dy * fy + dz * fz
+                        x_cam = dx * rx + dy * ry + dz * rz
+                        y_cam = dx * ux + dy * uy + dz * uz
+
+                        if z_cam <= 0.15:
+                            return (0.36 if is_active else 0.62), (0.42 if is_active else 0.38), False
+
+                        with self._lock:
+                            aspect = self._viewport_aspect
+                        tan_half_y = math.tan(math.radians(22.5))
+                        tan_half_x = tan_half_y * aspect
+                        ndc_x = x_cam / (z_cam * tan_half_x)
+                        ndc_y = y_cam / (z_cam * tan_half_y)
+                        sx = 0.5 + 0.5 * ndc_x
+                        sy = 0.5 - 0.5 * ndc_y
+                        on_screen = (-0.15 <= sx <= 1.15 and -0.15 <= sy <= 1.15)
+                        return round(sx, 4), round(sy, 4), on_screen
+            except Exception:
+                pass
+
+        # Fallback when camera vectors are not yet available
+        if is_active:
+            return 0.38, 0.44, True
         try:
             if sim_inst is not None and active_inst is not None:
                 p = sim_inst.position
                 a = active_inst.position
                 dx = float(p.x - a.x)
                 dz = float(p.z - a.z)
-                # Map nearby offset (-8..8 tiles) around center screen
-                sx = 0.50 + max(-0.28, min(0.28, dx * 0.045))
-                sy = 0.36 + max(-0.12, min(0.14, dz * 0.02))
-                return round(sx, 3), round(sy, 3)
+                sx = 0.58 + max(-0.24, min(0.24, dx * 0.045))
+                sy = 0.38 + max(-0.12, min(0.14, dz * 0.02))
+                return round(sx, 4), round(sy, 4), True
         except Exception:
             pass
-        offsets = [(0.48, 0.36), (0.60, 0.39), (0.37, 0.39), (0.54, 0.34)]
-        return offsets[index % len(offsets)]
+        offsets = [(0.60, 0.39), (0.70, 0.41), (0.32, 0.39), (0.54, 0.34)]
+        ox, oy = offsets[index % len(offsets)]
+        return ox, oy, True
+
+    def _speed_to_int(self, speed_mode):
+        if not IN_TS4 or ClockSpeedMode is None:
+            try:
+                return int(speed_mode)
+            except Exception:
+                return 1
+        try:
+            if speed_mode == ClockSpeedMode.PAUSED:
+                return 0
+            if speed_mode == ClockSpeedMode.NORMAL:
+                return 1
+            if speed_mode == ClockSpeedMode.SPEED2:
+                return 2
+            if speed_mode == ClockSpeedMode.SPEED3:
+                return 3
+            if hasattr(ClockSpeedMode, "SUPER_SPEED3") and speed_mode == ClockSpeedMode.SUPER_SPEED3:
+                return 3
+        except Exception:
+            pass
+        return 1
+
+    def _set_ts4_clock_speed(self, clock_svc, speed_mode, reason="SimPulse"):
+        try:
+            src = getattr(clock, "GameSpeedChangeSource", None)
+            if src is not None and hasattr(src, "USER"):
+                clock_svc.set_clock_speed(speed_mode, change_source=src.USER, reason=reason)
+                return True
+        except Exception:
+            pass
+        try:
+            clock_svc.set_clock_speed(speed_mode)
+            return True
+        except Exception:
+            return False
+
+    def refresh_anchors(self):
+        """Lightweight high-frequency anchor refresh (called ~8 Hz on TS4 main thread) for smooth bubble tracking."""
+        if not IN_TS4:
+            return self.get_anchors()
+        try:
+            client = services.client_manager().get_first_client()
+            zone = services.current_zone()
+            if client is None or zone is None or not getattr(zone, "is_zone_running", False):
+                return self.get_anchors()
+            active_sim = client.active_sim
+            active_info = client.active_sim_info
+            if active_info is None:
+                return self.get_anchors()
+
+            a_id = str(active_info.sim_id)
+            ax, ay, a_on = self._project_world_to_screen(active_sim, active_info, active_sim, 0, is_active=True)
+            contacts_map = {}
+            idx = 0
+            for sim_inst in services.sim_info_manager().instanced_sims_gen():
+                sid = str(sim_inst.sim_id)
+                if sid == a_id:
+                    continue
+                sx, sy, on_scr = self._project_world_to_screen(sim_inst, getattr(sim_inst, "sim_info", None), active_sim, idx, is_active=False)
+                dist = None
+                in_grp = False
+                if active_sim is not None:
+                    try:
+                        p = sim_inst.position
+                        a = active_sim.position
+                        dist = round(math.hypot(float(p.x - a.x), float(p.z - a.z)), 1)
+                    except Exception:
+                        dist = None
+                    try:
+                        if hasattr(active_sim, "is_in_group_with"):
+                            in_grp = bool(active_sim.is_in_group_with(sim_inst))
+                    except Exception:
+                        in_grp = False
+                contacts_map[sid] = {
+                    "screenX": sx,
+                    "screenY": sy,
+                    "onScreen": bool(on_scr),
+                    "onLot": True,
+                    "distance": dist,
+                    "inChatGroup": bool(in_grp),
+                }
+                idx += 1
+
+            cam_pos, cam_tgt = self._read_camera_vectors()
+            anchors = {
+                "activeSim": {
+                    "id": a_id,
+                    "screenX": ax,
+                    "screenY": ay,
+                    "onScreen": bool(a_on),
+                },
+                "contacts": contacts_map,
+                "cameraReady": bool(cam_pos is not None and cam_tgt is not None),
+                "ts": time.time(),
+            }
+            with self._lock:
+                self._anchors_cache = anchors
+            return anchors
+        except Exception:
+            return self.get_anchors()
+
+    def get_anchors(self):
+        with self._lock:
+            if self._anchors_cache is not None:
+                return dict(self._anchors_cache)
+            snap = self._cached_snapshot
+            active = snap.get("activeSim") or {}
+            contacts_map = {}
+            for c in (snap.get("contacts") or []):
+                contacts_map[str(c.get("id", ""))] = {
+                    "screenX": c.get("screenX", 0.58),
+                    "screenY": c.get("screenY", 0.38),
+                    "onScreen": bool(c.get("onScreen", c.get("onLot", True))),
+                    "onLot": bool(c.get("onLot", False)),
+                    "distance": c.get("distance"),
+                    "inChatGroup": bool(c.get("inChatGroup", False)),
+                }
+            return {
+                "activeSim": {
+                    "id": str(active.get("id", "demo_active")),
+                    "screenX": active.get("screenX", 0.36),
+                    "screenY": active.get("screenY", 0.44),
+                    "onScreen": bool(active.get("onScreen", True)),
+                },
+                "contacts": contacts_map,
+                "cameraReady": bool(self._camera_pos is not None and self._camera_target is not None),
+                "ts": time.time(),
+            }
 
     def refresh_snapshot(self):
         if not IN_TS4:
@@ -411,7 +668,7 @@ class GameBridge(object):
                 except Exception:
                     pass
 
-                sx, sy = self._estimate_screen_anchor(inst, active_sim, idx)
+                sx, sy, on_scr = self._project_world_to_screen(inst, si, active_sim, idx, is_active=False)
                 distance = None
                 in_chat_group = False
                 if on_lot and inst is not None and active_sim is not None:
@@ -453,8 +710,10 @@ class GameBridge(object):
                     "accent": self._sim_accent(sid),
                     "screenX": sx,
                     "screenY": sy,
+                    "onScreen": bool(on_scr and on_lot),
                 })
 
+            a_sx, a_sy, a_on_scr = self._project_world_to_screen(active_sim, active_info, active_sim, 0, is_active=True)
             nearby_names = [c["name"] for c in contacts if c.get("onLot")][:6]
             snap = {
                 "inGame": True,
@@ -468,7 +727,7 @@ class GameBridge(object):
                     "hour": hour,
                     "minute": minute,
                     "isPaused": bool(is_paused),
-                    "speed": 0 if is_paused else 1,
+                    "speed": self._speed_to_int(cur_speed),
                 },
                 "lot": {
                     "name": lot_name,
@@ -490,6 +749,9 @@ class GameBridge(object):
                     "traits": self._get_traits(active_info),
                     "bio": custom_bios.get(a_id, "Активный персонаж вашей семьи в The Sims 4."),
                     "accent": self._sim_accent(a_id),
+                    "screenX": a_sx,
+                    "screenY": a_sy,
+                    "onScreen": bool(a_on_scr),
                 },
                 "contacts": contacts,
             }
@@ -504,28 +766,50 @@ class GameBridge(object):
             return dict(self._cached_snapshot)
 
     def pause_for_input(self):
-        if not IN_TS4:
-            return {"ok": True, "wasPaused": False}
+        with self._lock:
+            if not IN_TS4:
+                clk = self._cached_snapshot.setdefault("clock", {"isPaused": False, "speed": 1})
+                if self._saved_speed is None:
+                    cur = 0 if clk.get("isPaused") else int(clk.get("speed", 1) or 1)
+                    self._saved_speed = cur
+                was_paused = (self._saved_speed == 0)
+                if not was_paused:
+                    clk["isPaused"] = True
+                    clk["speed"] = 0
+                return {"ok": True, "wasPaused": was_paused, "savedSpeed": int(self._saved_speed)}
         try:
             clock_svc = services.game_clock_service()
-            if self._saved_speed is None:
-                self._saved_speed = clock_svc.clock_speed
-            was_paused = (self._saved_speed == ClockSpeedMode.PAUSED)
+            with self._lock:
+                if self._saved_speed is None:
+                    self._saved_speed = clock_svc.clock_speed
+                saved = self._saved_speed
+            was_paused = (saved == ClockSpeedMode.PAUSED)
             if not was_paused:
-                clock_svc.set_clock_speed(ClockSpeedMode.PAUSED)
-            return {"ok": True, "wasPaused": was_paused}
+                self._set_ts4_clock_speed(clock_svc, ClockSpeedMode.PAUSED, reason="SimPulse input pause")
+            return {"ok": True, "wasPaused": was_paused, "savedSpeed": self._speed_to_int(saved)}
         except Exception:
             return {"ok": False}
 
     def restore_speed_after_input(self):
-        if not IN_TS4:
-            return {"ok": True}
+        with self._lock:
+            if self._saved_speed is None:
+                return {"ok": True, "restored": False}
+            saved = self._saved_speed
+            self._saved_speed = None
+            if not IN_TS4:
+                clk = self._cached_snapshot.setdefault("clock", {"isPaused": False, "speed": 1})
+                if saved != 0:
+                    clk["speed"] = int(saved)
+                    clk["isPaused"] = False
+                else:
+                    clk["speed"] = 0
+                    clk["isPaused"] = True
+                return {"ok": True, "restored": True, "speed": int(saved)}
         try:
             clock_svc = services.game_clock_service()
-            if self._saved_speed is not None:
-                clock_svc.set_clock_speed(self._saved_speed)
-                self._saved_speed = None
-            return {"ok": True}
+            if saved != ClockSpeedMode.PAUSED:
+                self._set_ts4_clock_speed(clock_svc, saved, reason="SimPulse restore speed")
+            return {"ok": True, "restored": True, "speed": self._speed_to_int(saved)}
         except Exception:
             return {"ok": False}
 
@@ -695,8 +979,13 @@ class GameBridge(object):
             p = target_inst.position
             a = active_sim.position
             dist = math.hypot(float(p.x - a.x), float(p.z - a.z))
+            dy = abs(float(p.y - a.y))
         except Exception:
             dist = 99.0
+            dy = 0.0
+
+        if dy > 1.8:
+            return False
 
         in_same_group = False
         try:
@@ -976,6 +1265,440 @@ class GameBridge(object):
                     self._pending_approach = None
         return {"ok": True}
 
+    def _resolve_phone_call_affordances(self):
+        """Resolves real non-picker Base Game TS4 phone call SuperInteractions (putting a real phone action in the Sim's queue)."""
+        if self._phone_call_affordances is not None:
+            return self._phone_call_affordances
+        out = []
+        if not IN_TS4:
+            self._phone_call_affordances = out
+            return out
+        try:
+            import sims4.resources
+            from interactions.base.super_interaction import SuperInteraction
+            from interactions.base.immediate_interaction import ImmediateSuperInteraction
+            try:
+                from interactions.base.picker_interaction import PickerSuperInteraction
+            except Exception:
+                PickerSuperInteraction = None
+
+            affordance_mgr = services.get_instance_manager(sims4.resources.Types.INTERACTION)
+            seen_ids = set()
+
+            def _is_valid_phone_si(aff):
+                if aff is None:
+                    return False
+                try:
+                    if not issubclass(aff, SuperInteraction):
+                        return False
+                    if issubclass(aff, ImmediateSuperInteraction):
+                        return False
+                    if PickerSuperInteraction is not None and issubclass(aff, PickerSuperInteraction):
+                        return False
+                    return True
+                except Exception:
+                    return False
+
+            def _add_candidate(score, aff):
+                if not _is_valid_phone_si(aff):
+                    return
+                aid = id(aff)
+                if aid in seen_ids:
+                    return
+                seen_ids.add(aid)
+                out.append((score, aff))
+
+            # Step A: Extract real continuation SuperInteraction from phone_Chat picker (13784) or any phone_chat picker
+            def _extract_continuations(picker_aff, base_score=200):
+                if picker_aff is None:
+                    return
+                for attr in ("actor_continuation", "picked_continuation", "continuations"):
+                    conts = getattr(picker_aff, attr, None)
+                    if not conts:
+                        continue
+                    try:
+                        for c in conts:
+                            target_aff = getattr(c, "affordance", None)
+                            if target_aff is not None:
+                                _add_candidate(base_score, target_aff)
+                    except Exception:
+                        pass
+
+            try:
+                phone_chat_picker = affordance_mgr.get(sims4.resources.get_resource_key(13784, sims4.resources.Types.INTERACTION))
+                _extract_continuations(phone_chat_picker, base_score=240)
+                if _is_valid_phone_si(phone_chat_picker):
+                    _add_candidate(230, phone_chat_picker)
+            except Exception:
+                pass
+
+            # Step B: Scan loaded interactions for real non-picker phone chat/talk/call SuperInteractions
+            excluded = (
+                "picker", "text", "photo", "selfie", "npc", "autonomous", "death", "grim",
+                "toddler", "infant", "child", "vampire", "werewolf", "mermaid", "spellcaster",
+                "ghost", "alien", "travel", "vacation", "hire", "order", "delivery", "job",
+                "career", "quit", "invite", "cancel", "prank", "browse", "game", "stream",
+                "socialmedia", "sell", "buy", "adopt", "report", "silence", "mute", "ring",
+            )
+            for aff in affordance_mgr.types.values():
+                try:
+                    name = getattr(aff, "__name__", "").lower()
+                    if not name or "phone" not in name:
+                        continue
+                    if "phone_chat" in name and PickerSuperInteraction is not None and issubclass(aff, PickerSuperInteraction):
+                        _extract_continuations(aff, base_score=210)
+                        continue
+                    if not _is_valid_phone_si(aff):
+                        continue
+                    if any(ex in name for ex in excluded):
+                        continue
+                    if not ("chat" in name or "talk" in name or "call" in name or "converse" in name):
+                        continue
+                    score = 100
+                    if "phone_chat" in name:
+                        score += 60
+                    elif "phone_talk" in name or "phone_call" in name:
+                        score += 45
+                    if "continuation" in name or "frompicker" in name:
+                        score += 20
+                    score -= min(30, len(name) // 3)
+                    _add_candidate(score, aff)
+                except Exception:
+                    continue
+
+            out.sort(key=lambda pair: pair[0], reverse=True)
+            self._phone_call_affordances = [pair[1] for pair in out[:8]]
+        except Exception as exc:
+            self._last_action_debug = {"phoneResolveError": str(exc)}
+            self._phone_call_affordances = []
+        return self._phone_call_affordances
+
+    def _cancel_face_to_face_chats(self, active_sim):
+        """Suspends/ends active face-to-face social interactions on active_sim when accepting a phone call."""
+        cancelled = 0
+        if not IN_TS4 or active_sim is None:
+            return cancelled
+        try:
+            from interactions.interaction_finisher import FinishingType
+            all_ints = []
+            if hasattr(active_sim, "si_state"):
+                all_ints.extend(list(active_sim.si_state))
+            if hasattr(active_sim, "queue"):
+                all_ints.extend(list(active_sim.queue))
+            for si in all_ints:
+                if getattr(si, "is_finishing", False) or getattr(si, "finishing", False):
+                    continue
+                sname = getattr(si, "__name__", "").lower()
+                aff_name = getattr(getattr(si, "affordance", None), "__name__", "").lower()
+                if "phone" in sname or "phone" in aff_name:
+                    continue
+                is_social = getattr(si, "is_social", False) or ("chat" in sname) or ("chat" in aff_name) or ("social" in aff_name)
+                if is_social and hasattr(si, "cancel"):
+                    try:
+                        si.cancel(FinishingType.USER_CANCEL, cancel_reason_msg="SimPulse accepted phone call")
+                        cancelled += 1
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        self.cancel_approach(cancel_in_game=True)
+        return cancelled
+
+    def _find_active_phone_si(self, active_sim):
+        if not IN_TS4 or active_sim is None:
+            return None
+        try:
+            resolved = set(self._resolve_phone_call_affordances())
+            all_ints = []
+            if hasattr(active_sim, "si_state"):
+                all_ints.extend(list(active_sim.si_state))
+            if hasattr(active_sim, "queue"):
+                all_ints.extend(list(active_sim.queue))
+            for si in all_ints:
+                if getattr(si, "is_finishing", False) or getattr(si, "finishing", False):
+                    continue
+                aff = getattr(si, "affordance", None)
+                sname = getattr(si, "__name__", "").lower()
+                aff_name = getattr(aff, "__name__", "").lower()
+                if aff in resolved or ("phone" in sname) or ("phone" in aff_name):
+                    if "chat" in sname or "chat" in aff_name or "talk" in sname or "talk" in aff_name or "call" in sname or "call" in aff_name or aff in resolved:
+                        return si
+        except Exception:
+            pass
+        return None
+
+    def begin_phone_call(self, caller=None):
+        """Accepts an incoming call by ending face-to-face chat and queueing a real TS4 phone SuperInteraction."""
+        caller = caller or {}
+        caller_id = caller.get("id")
+        caller_name = caller.get("name") or caller.get("firstName") or "Собеседник"
+        self.restore_speed_after_input()
+
+        if not IN_TS4:
+            self._call_seq += 1
+            call_id = "call_{}".format(self._call_seq)
+            if caller.get("simulateFail"):
+                with self._lock:
+                    self._active_phone_call = None
+                return {
+                    "ok": False,
+                    "callId": call_id,
+                    "status": "failed",
+                    "reasonCode": "push_failed",
+                    "reasonText": "Не удалось запустить действие звонка в игре.",
+                }
+            with self._lock:
+                self._active_phone_call = {
+                    "id": call_id,
+                    "caller": caller,
+                    "si": None,
+                    "createdAt": time.time(),
+                    "startedAt": None,
+                    "status": "starting",
+                    "reasonCode": None,
+                    "reasonText": None,
+                    "demoDelay": float(caller.get("demoDelay", 0.45)),
+                }
+            return {"ok": True, "callId": call_id, "status": "starting"}
+
+        try:
+            from interactions.context import InteractionContext, QueueInsertStrategy
+            from interactions.priority import Priority
+
+            client = services.client_manager().get_first_client()
+            if client is None or client.active_sim is None:
+                return {"ok": False, "status": "failed", "reasonCode": "active_missing", "reasonText": "Активный персонаж недоступен."}
+
+            active_sim = client.active_sim
+            cancelled_chats = self._cancel_face_to_face_chats(active_sim)
+            cands = self._resolve_phone_call_affordances()
+            if not cands:
+                self._last_action_debug = {"action": "phone_call", "status": "no_affordance"}
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "reasonCode": "no_affordance",
+                    "reasonText": "В игре не найдено действие звонка по телефону.",
+                }
+
+            picked_ids = None
+            try:
+                if caller_id is not None and str(caller_id).isdigit():
+                    picked_ids = (int(caller_id),)
+            except Exception:
+                picked_ids = None
+
+            pushed_si = None
+            pushed_aff_name = ""
+            last_err = ""
+            for aff in cands:
+                aff_name = getattr(aff, "__name__", str(aff))
+                ctx = InteractionContext(
+                    active_sim,
+                    InteractionContext.SOURCE_SCRIPT_WITH_USER_INTENT,
+                    Priority.High,
+                    insert_strategy=QueueInsertStrategy.NEXT,
+                )
+                for use_picked in ((True, False) if picked_ids else (False,)):
+                    try:
+                        if use_picked:
+                            res = active_sim.push_super_affordance(aff, active_sim, ctx, picked_item_ids=picked_ids)
+                        else:
+                            res = active_sim.push_super_affordance(aff, active_sim, ctx)
+                        si = getattr(res, "interaction", None)
+                        if si is None:
+                            exec_res = getattr(res, "execute_result", None)
+                            si = getattr(exec_res, "interaction", None) if exec_res is not None else None
+                        if bool(res) or si is not None:
+                            pushed_si = si if si is not None else self._find_active_phone_si(active_sim)
+                            pushed_aff_name = aff_name
+                            break
+                    except Exception as exc:
+                        last_err = str(exc)
+                if pushed_si is not None or pushed_aff_name:
+                    break
+
+            if pushed_si is None and not pushed_aff_name:
+                self._last_action_debug = {"action": "phone_call", "status": "push_failed", "error": last_err, "candidates": len(cands)}
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "reasonCode": "push_failed",
+                    "reasonText": "Не удалось поставить звонок {} в очередь действий.".format(caller_name),
+                }
+
+            self._call_seq += 1
+            call_id = "call_{}".format(self._call_seq)
+            with self._lock:
+                self._active_phone_call = {
+                    "id": call_id,
+                    "caller": caller,
+                    "si": pushed_si,
+                    "affordance": pushed_aff_name,
+                    "createdAt": time.time(),
+                    "startedAt": None,
+                    "status": "starting",
+                    "reasonCode": None,
+                    "reasonText": None,
+                }
+            self._last_action_debug = {
+                "action": "phone_call",
+                "status": "starting",
+                "id": call_id,
+                "affordance": pushed_aff_name,
+                "cancelledChats": cancelled_chats,
+            }
+            return {"ok": True, "callId": call_id, "status": "starting", "cancelledChats": cancelled_chats}
+        except Exception as exc:
+            self._last_action_debug = {"action": "phone_call", "error": str(exc)}
+            return {"ok": False, "status": "failed", "reasonCode": "error", "reasonText": "Ошибка запуска звонка в игре."}
+
+    def poll_phone_call(self):
+        """Main-thread observer for active/starting TS4 phone call interaction."""
+        with self._lock:
+            pc = self._active_phone_call
+            if pc is None or pc["status"] in ("failed", "ended"):
+                return
+        if not IN_TS4:
+            if pc["status"] == "starting" and (time.time() - pc["createdAt"]) >= pc.get("demoDelay", 0.45):
+                with self._lock:
+                    if self._active_phone_call is pc and pc["status"] == "starting":
+                        pc["status"] = "active"
+                        pc["startedAt"] = time.time()
+            return
+        try:
+            client = services.client_manager().get_first_client()
+            active_sim = client.active_sim if client is not None else None
+            if active_sim is None:
+                with self._lock:
+                    if self._active_phone_call is pc:
+                        pc["status"] = "failed" if pc["status"] == "starting" else "ended"
+                        pc["reasonCode"] = "active_missing"
+                        pc["reasonText"] = "Активный персонаж недоступен."
+                return
+
+            si = pc.get("si")
+            if si is None:
+                si = self._find_active_phone_si(active_sim)
+                pc["si"] = si
+
+            live_list = []
+            try:
+                live_list = list(getattr(active_sim, "si_state", [])) + list(getattr(active_sim, "queue", []))
+            except Exception:
+                live_list = []
+
+            fin_type = str(getattr(si, "finishing_type", "")).upper() if si is not None else ""
+            user_canceled = (
+                bool(getattr(si, "has_been_user_canceled", False))
+                or bool(getattr(si, "user_canceled", False))
+                or ("USER_CANCEL" in fin_type)
+            ) if si is not None else False
+            trans_failed = (
+                bool(getattr(si, "transition_failed", False))
+                or ("TRANSITION_FAILURE" in fin_type)
+            ) if si is not None else False
+            is_finishing = bool(getattr(si, "is_finishing", False)) if si is not None else False
+            is_exited = ("EXITED" in str(getattr(si, "pipeline_progress", "")).upper()) if si is not None else False
+            in_live = (si in live_list) if si is not None else False
+            is_running = (
+                bool(getattr(si, "running", False))
+                or ("RUNNING" in str(getattr(si, "pipeline_progress", "")).upper())
+            ) if si is not None else False
+
+            if pc["status"] == "starting":
+                if user_canceled:
+                    pc["status"] = "failed"
+                    pc["reasonCode"] = "user_cancel"
+                    pc["reasonText"] = "Звонок отменён в очереди действий."
+                    self._last_action_debug = {"action": "phone_call", "status": "failed", "reason": "user_cancel"}
+                    return
+                if trans_failed:
+                    pc["status"] = "failed"
+                    pc["reasonCode"] = "transition_failed"
+                    pc["reasonText"] = "Сим не смог начать звонок."
+                    self._last_action_debug = {"action": "phone_call", "status": "failed", "reason": "transition_failed"}
+                    return
+                if si is not None and is_running and not is_finishing and not is_exited:
+                    pc["status"] = "active"
+                    pc["startedAt"] = time.time()
+                    self._last_action_debug = {"action": "phone_call", "status": "active", "id": pc["id"]}
+                    return
+                if si is None or is_finishing or is_exited or not in_live:
+                    alt = self._find_active_phone_si(active_sim)
+                    if alt is not None and alt is not si and not bool(getattr(alt, "is_finishing", False)):
+                        pc["si"] = alt
+                        return
+                    if time.time() - pc["createdAt"] >= 0.8:
+                        pc["status"] = "failed"
+                        pc["reasonCode"] = "not_started"
+                        pc["reasonText"] = "Звонок не начался или был прерван игрой."
+                        self._last_action_debug = {"action": "phone_call", "status": "failed", "reason": "not_started", "finType": fin_type}
+            elif pc["status"] == "active":
+                if user_canceled:
+                    pc["status"] = "ended"
+                    pc["reasonCode"] = "user_cancel"
+                    pc["reasonText"] = "Звонок отменён в игре."
+                    self._last_action_debug = {"action": "phone_call", "status": "ended", "reason": "user_cancel"}
+                    return
+                if si is None or is_finishing or is_exited or not in_live:
+                    alt = self._find_active_phone_si(active_sim)
+                    if alt is not None and alt is not si and not bool(getattr(alt, "is_finishing", False)):
+                        pc["si"] = alt
+                        return
+                    pc["status"] = "ended"
+                    pc["reasonCode"] = "ended_in_game"
+                    pc["reasonText"] = "Действие звонка завершилось в игре."
+                    self._last_action_debug = {"action": "phone_call", "status": "ended", "reason": "ended_in_game"}
+        except Exception as exc:
+            self._last_action_debug = {"action": "phone_call_poll_err", "error": str(exc)}
+
+    def get_phone_call_state(self):
+        with self._lock:
+            pc = self._active_phone_call
+            if pc is None:
+                return None
+            return {
+                "id": pc["id"],
+                "caller": pc.get("caller"),
+                "status": pc["status"],
+                "reasonCode": pc.get("reasonCode"),
+                "reasonText": pc.get("reasonText"),
+                "startedAt": pc.get("startedAt"),
+            }
+
+    def decline_phone_call(self):
+        """Declining an incoming call leaves any ongoing face-to-face conversation intact."""
+        self._last_action_debug = {"action": "phone_call", "status": "declined_preserved_chat"}
+        return {"ok": True, "faceToFacePreserved": True}
+
+    def end_phone_call(self, cancel_in_game=True):
+        with self._lock:
+            pc = self._active_phone_call
+            self._active_phone_call = None
+        if cancel_in_game and IN_TS4:
+            try:
+                from interactions.interaction_finisher import FinishingType
+                si = pc.get("si") if pc is not None else None
+                if si is not None and hasattr(si, "cancel"):
+                    si.cancel(FinishingType.USER_CANCEL, cancel_reason_msg="SimPulse hangup")
+                client = services.client_manager().get_first_client()
+                active_sim = client.active_sim if client is not None else None
+                if active_sim is not None:
+                    alt = self._find_active_phone_si(active_sim)
+                    if alt is not None and alt is not si and hasattr(alt, "cancel"):
+                        alt.cancel(FinishingType.USER_CANCEL, cancel_reason_msg="SimPulse hangup")
+            except Exception:
+                pass
+        return {"ok": True}
+
+    def clear_phone_call(self, call_id=None):
+        with self._lock:
+            if self._active_phone_call is not None:
+                if call_id is None or self._active_phone_call.get("id") == call_id:
+                    self._active_phone_call = None
+        return {"ok": True}
+
     def ensure_sims_chatting(self, sim_id, force=False):
         """Brings active_sim and target_inst together into a shared TS4 SocialGroup (sim_Chat) so they face each other and do not wander off."""
         if not IN_TS4:
@@ -1231,19 +1954,32 @@ class GameBridge(object):
             if found is None:
                 si = getattr(target_sim, "sim_info", target_sim)
                 name = "{} {}".format(getattr(si, "first_name", "Сим"), getattr(si, "last_name", "")).strip()
+                client = services.client_manager().get_first_client() if IN_TS4 else None
+                active_sim = client.active_sim if client is not None else None
+                sx, sy, on_scr = self._project_world_to_screen(target_sim, si, active_sim, 0, is_active=False)
+                dist = None
+                if active_sim is not None and hasattr(target_sim, "position"):
+                    try:
+                        p = target_sim.position
+                        a = active_sim.position
+                        dist = round(math.hypot(float(p.x - a.x), float(p.z - a.z)), 1)
+                    except Exception:
+                        dist = None
                 found = {
                     "id": sid or "target_sim",
                     "name": name or "Персонаж",
                     "firstName": getattr(si, "first_name", "Сим"),
                     "mood": "Обычное",
                     "onLot": True,
+                    "distance": dist,
                     "friendship": 40,
                     "romance": 0,
                     "traits": ["Персонаж"],
                     "bio": "Персонаж на участке.",
                     "accent": self._sim_accent(sid),
-                    "screenX": 0.50,
-                    "screenY": 0.42,
+                    "screenX": sx,
+                    "screenY": sy,
+                    "onScreen": bool(on_scr),
                 }
             self.store.push_event("open_sim_menu", {"sim": found})
         except Exception:
