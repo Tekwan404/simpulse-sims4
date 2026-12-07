@@ -7,6 +7,7 @@ const { URL } = require('url');
 const { SimPulseDB } = require('./db');
 const { SimPulseAI } = require('./ai');
 const { SimPulseWSHub } = require('./ws');
+const ru = require('./ru_grammar');
 
 function createServer(opts = {}) {
   const port = Number(opts.port || process.env.SIMPULSE_PORT || 41938);
@@ -75,6 +76,28 @@ function createServer(opts = {}) {
         });
       }
 
+      if (req.method === 'GET' && pathname === '/api/bundle') {
+        const cfg = db.getConfig();
+        return sendJson(res, {
+          ok: true,
+          health: {
+            connected: true,
+            aiReady: !!(cfg.baseUrl && cfg.model && (cfg.hasApiKey || cfg.baseUrl.includes('127.0.0.1') || cfg.baseUrl.includes('localhost'))),
+            provider: cfg.provider,
+            model: cfg.model,
+            wsOnline: ws.onlineCount(),
+            url: `http://${host}:${port}`,
+          },
+          posts: db.listFeedPosts(),
+          trends: db.getFeedTrends(),
+          notifications: db.listFeedNotifications(),
+          rooms: db.listRooms(),
+          rumors: db.listRumors(12),
+          promises: db.listPromises(null),
+          ts: Date.now(),
+        });
+      }
+
       if (req.method === 'GET' && pathname === '/api/config') {
         const cfg = db.getConfig();
         return sendJson(res, {
@@ -103,6 +126,7 @@ function createServer(opts = {}) {
 
       // ==================== AI ORCHESTRATION ====================
       if (req.method === 'POST' && pathname === '/api/ai/chat') {
+        const t0 = Date.now();
         const body = await readJson(req);
         const participants = Array.isArray(body.participants) ? body.participants : [];
         const responder = body.responder || participants[0] || { id: 'sim', name: 'Собеседник' };
@@ -116,6 +140,7 @@ function createServer(opts = {}) {
           groupMembers: participants,
           scene: body.scene || {},
         });
+        const tDb0 = Date.now();
         // Persist in SQLite diary as well
         db.addDiaryEntry({
           simIds: participants.map(p => String(p.id || '')),
@@ -129,13 +154,24 @@ function createServer(opts = {}) {
           mood: responder.mood || 'Общение',
           mode: result.mode,
         });
-        return sendJson(res, { ok: true, responder, ...result, usage: db.getUsageStats() });
+        const dbMs = Date.now() - tDb0;
+        const totalMs = Date.now() - t0;
+        return sendJson(res, {
+          ok: true,
+          responder,
+          ...result,
+          timings: { prepMs: result.prepMs || 0, llmMs: result.latencyMs || 0, dbMs, totalMs },
+          usage: db.getUsageStats(),
+        });
       }
 
       if (req.method === 'POST' && pathname === '/api/ai/lot') {
+        const t0 = Date.now();
         const body = await readJson(req);
         const targets = Array.isArray(body.targets) ? body.targets.slice(0, 3) : [];
         const replies = [];
+        let llmTotal = 0;
+        let prepTotal = 0;
         for (const t of targets) {
           const r = await ai.generateLotReply({
             targetSim: t,
@@ -146,6 +182,8 @@ function createServer(opts = {}) {
             tone: body.tone || '',
             scene: body.scene || {},
           });
+          llmTotal += (r.latencyMs || 0);
+          prepTotal += (r.prepMs || 0);
           db.addDiaryEntry({
             simIds: [String(t.id || '')],
             simNames: [t.name || 'Сим'],
@@ -158,9 +196,14 @@ function createServer(opts = {}) {
             mood: t.mood || 'Живой разговор',
             mode: r.mode,
           });
-          replies.push({ simId: String(t.id || ''), simName: t.name || 'Сим', ...r });
+          replies.push({ simId: String(t.id || ''), simName: t.name || 'Сим', gender: t.gender || null, ...r });
         }
-        return sendJson(res, { ok: true, replies, usage: db.getUsageStats() });
+        return sendJson(res, {
+          ok: true,
+          replies,
+          timings: { prepMs: prepTotal, llmMs: llmTotal, totalMs: Date.now() - t0 },
+          usage: db.getUsageStats(),
+        });
       }
 
       if (req.method === 'POST' && pathname === '/api/ai/autonomous') {
@@ -183,7 +226,7 @@ function createServer(opts = {}) {
             text: r.text,
             tab: 'friends',
           });
-          db.addFeedNotification(actor.name, 'post', `опубликовал(а) новую запись: «${r.text.slice(0, 60)}»`, post.id);
+          db.addFeedNotification(actor.name, 'post', ru.feedPublished(actor, r.text), post.id);
           ws.broadcast('feed_post', post);
         }
         return sendJson(res, { ok: true, kind, actor, ...r, post, usage: db.getUsageStats() });
@@ -338,7 +381,7 @@ function createServer(opts = {}) {
             lotName: post.lot,
           });
           aiComment = db.addFeedComment(post.id, commenter.name, cRes.text);
-          db.addFeedNotification(commenter.name, 'comment', `прокомментировал(а) ваш пост: «${cRes.text}»`, post.id);
+          db.addFeedNotification(commenter.name, 'comment', ru.feedCommented(commenter, cRes.text), post.id);
           ws.broadcast('feed_comment', aiComment);
         } catch (e) {}
 
@@ -371,7 +414,7 @@ function createServer(opts = {}) {
               lotName: post.lot,
             });
             replyComment = db.addFeedComment(post.id, post.author, cRes.text);
-            db.addFeedNotification(post.author, 'comment', `ответил(а) на ваш комментарий: «${cRes.text}»`, post.id);
+            db.addFeedNotification(post.author, 'comment', ru.feedReplied(post.authorGender || null, cRes.text), post.id);
             ws.broadcast('feed_comment', replyComment);
           }
         } catch (e) {}

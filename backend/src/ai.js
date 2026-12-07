@@ -1,6 +1,8 @@
 // Universal OpenAI-compatible AI Orchestration Engine (OpenAI / OpenRouter / DeepSeek / Ollama / LM Studio / Custom)
 'use strict';
 
+const ru = require('./ru_grammar');
+
 const PROVIDER_PRESETS = {
   tooken:     { label: 'Tooken Club', baseUrl: 'https://tooken.club/v1',      defaultModel: 'deepseek-v4.1-flash-1017', needsKey: true },
   openrouter: { label: 'OpenRouter',  baseUrl: 'https://openrouter.ai/api/v1', defaultModel: 'openai/gpt-4o-mini',      needsKey: true },
@@ -26,7 +28,7 @@ const SEED_GOALS = [
 ];
 const SEED_SECRETS = [
   'Втайне мечтает всё бросить и уехать на пару недель к морю, но боится признаться.',
-  'Хранит старое письмо, которое когда-то перевернуло его(её) взгляд на любовь.',
+  'Хранит старое письмо, которое когда-то полностью перевернуло взгляд на любовь.',
   'Ночами пишет рассказы о соседях по району под вымышленным именем.',
   'Испытывает тайную симпатию к одному из знакомых, но скрывает это за шутками.',
 ];
@@ -172,8 +174,10 @@ class SimPulseAI {
     const pendingPromises = sim && sim.id ? this.db.listPromises(sim.id).filter(p => p.status === 'pending').slice(0, 3) : [];
 
     const factsLines = recall.facts.map(f => `- ${f.text}`).join('\n');
+    const activeSaidVerb = ru.pick(activeSim, 'сказал', 'сказала', 'написал');
+    const simRepliedVerb = ru.pick(sim, 'ответил', 'ответила', 'ответ');
     const memLines = recall.diary.map(d =>
-      `- [${d.source === 'phone' ? 'Телефон' : 'На участке'}] ${d.gameTime || ''}: ${activeSim.firstName || 'Игрок'} сказал(а) «${d.text}» → Ты ответил(а) «${d.replyText || ''}»`
+      `- [${d.source === 'phone' ? 'Телефон' : 'На участке'}] ${d.gameTime || ''}: ${activeSim.firstName || 'Игрок'} (${activeSaidVerb}): «${d.text}» → Ты (${simRepliedVerb}): «${d.replyText || ''}»`
     ).join('\n');
     const rumorLines = rumors.map(r => `- ${r.summary}`).join('\n');
     const promiseLines = pendingPromises.map(p => `- ${p.title}`).join('\n');
@@ -181,6 +185,10 @@ class SimPulseAI {
     const genderHint = sim.gender === 'female'
       ? 'Пол: женский (говори о себе в женском роде).'
       : (sim.gender === 'male' ? 'Пол: мужской (говори о себе в мужском роде).' : '');
+    const activeGenderHint = activeSim && activeSim.gender === 'female'
+      ? ' (женский пол, обращайся в женском роде)'
+      : (activeSim && activeSim.gender === 'male' ? ' (мужской пол, обращайся в мужском роде)' : '');
+    const busyVerb = ru.pick(sim, 'занят', 'занята', 'занятие');
 
     const worldContext = [
       worldNotes.world ? `Лор мира: ${worldNotes.world}` : '',
@@ -199,9 +207,9 @@ class SimPulseAI {
       traits ? `Черты характера: ${traits}.` : '',
       persona.goal ? `Твоя личная цель: ${persona.goal}.` : '',
       persona.secret ? (persona.canReveal ? `Твой личный секрет (ты доверяешь собеседнику и можешь аккуратно поделиться им): ${persona.secret}` : `У тебя есть личный секрет, но вы ещё недостаточно близки — храни его и не раскрывай.`) : '',
-      sim.activity ? `Прямо сейчас в игре ты занят(а): ${sim.activity}.` : '',
+      sim.activity ? `Прямо сейчас в игре (${busyVerb}): ${sim.activity}.` : '',
       sim.bio ? `Биография: ${sim.bio}` : '',
-      `Собеседник: ${activeSim && activeSim.name ? activeSim.name : 'Активный сим'}${activeSim && activeSim.mood ? ` (настроение: ${activeSim.mood})` : ''}.`,
+      `Собеседник: ${activeSim && activeSim.name ? activeSim.name : 'Активный сим'}${activeGenderHint}${activeSim && activeSim.mood ? ` (настроение: ${activeSim.mood})` : ''}.`,
       `Отношения: дружба ${sim.friendship ?? 40}/100, романтика ${sim.romance ?? 0}/100${relBits ? ` (${relBits})` : ''}.`,
       [lotName ? `Локация: ${lotName}.` : '', scene.timeOfDay ? `Время суток: ${scene.timeOfDay}.` : '', scene.nearbySims && scene.nearbySims.length ? `Рядом на участке: ${scene.nearbySims.join(', ')}.` : ''].filter(Boolean).join(' '),
       worldContext ? `Контекст мира:\n${worldContext}` : '',
@@ -297,12 +305,14 @@ class SimPulseAI {
     } catch (e) {}
   }
 
-  _fallbackReply(simName, text, context) {
+  _fallbackReply(targetSim, text, context, activeSim) {
     const low = String(text || '').toLowerCase();
+    const g = ru.resolveGender(targetSim);
+    const ag = ru.resolveGender(activeSim);
     if (/привет|здравств|хай|добрый/.test(low)) {
       return context === 'lot'
-        ? 'Привет! Рад(а) наконец поболтать с тобой вживую.'
-        : 'Привет! Только что вспоминал(а) о тебе — как проходит день?';
+        ? ru.pick(g, 'Привет! Рад наконец поболтать с тобой вживую.', 'Привет! Рада наконец поболтать с тобой вживую.', 'Привет! Здорово наконец поболтать вживую.')
+        : ru.pick(g, 'Привет! Только что вспоминал о тебе — как проходит день?', 'Привет! Только что вспоминала о тебе — как проходит день?', 'Привет! Как проходит твой день?');
     }
     if (/кофе|встрет|приглаш|гулят|парк|вечер/.test(low)) {
       return 'Звучит отлично! Я с удовольствием присоединюсь, как только освобожусь.';
@@ -312,7 +322,11 @@ class SimPulseAI {
     }
     return context === 'lot'
       ? 'Точно подмечено! Здесь и правда отличная атмосфера для разговора.'
-      : 'Понял(а) тебя! Спасибо, что написал(а) — обязательно продолжим эту тему.';
+      : ru.pick(g,
+          ru.pick(ag, 'Понял тебя! Спасибо, что написал — обязательно продолжим эту тему.', 'Понял тебя! Спасибо, что написала — обязательно продолжим эту тему.', 'Понял тебя! Спасибо за сообщение — обязательно продолжим эту тему.'),
+          ru.pick(ag, 'Поняла тебя! Спасибо, что написал — обязательно продолжим эту тему.', 'Поняла тебя! Спасибо, что написала — обязательно продолжим эту тему.', 'Поняла тебя! Спасибо за сообщение — обязательно продолжим эту тему.'),
+          'Спасибо за сообщение — обязательно продолжим эту тему!'
+        );
   }
 
   _estimateRelationshipDelta(userText, replyText) {
@@ -331,6 +345,7 @@ class SimPulseAI {
   }
 
   async generateChatReply({ targetSim, activeSim, lotName, history = [], userText, isGroup = false, groupMembers = [], scene = {} }) {
+    const tPrep0 = Date.now();
     const cfg = this.db.getConfig();
     const sys = [
       this._buildSimContext(targetSim, activeSim, lotName, userText, scene),
@@ -349,19 +364,20 @@ class SimPulseAI {
       });
     }
     messages.push({ role: 'user', content: userText });
+    const prepMs = Date.now() - tPrep0;
 
     const r = await this._callChatCompletions('chat', messages, { maxTokens: 340 });
     if (r.ok && r.text) {
       const st = this._parseStructuredReply(r.text, userText, 'phone');
       this._recordSideEffects(targetSim, activeSim, lotName, st);
       this._maybeAutoConsolidate(targetSim, activeSim);
-      return { text: st.reply, ...st, mode: 'ai', model: r.model, latencyMs: r.latencyMs };
+      return { text: st.reply, ...st, mode: 'ai', model: r.model, latencyMs: r.latencyMs, prepMs };
     }
-    const fb = this._fallbackReply(targetSim.name, userText, 'phone');
+    const fb = this._fallbackReply(targetSim, userText, 'phone', activeSim);
     const st = this._parseStructuredReply(fb, userText, 'phone');
     this._recordSideEffects(targetSim, activeSim, lotName, st);
     this.db.logUsage({ endpoint: 'chat', model: 'local-fallback', mode: 'fallback', latencyMs: 1, ok: true });
-    return { text: st.reply, ...st, mode: 'fallback', fallbackReason: r.error };
+    return { text: st.reply, ...st, mode: 'fallback', fallbackReason: r.error, latencyMs: 1, prepMs };
   }
 
   async generateGroupChainReply({ participants = [], activeSim, lotName, history = [], userText, scene = {} }) {
@@ -423,8 +439,9 @@ class SimPulseAI {
       } catch (e) {}
     }
     if (!parsed) {
+      const noticeVerb = ru.pick(simB, 'ты заметил', 'ты заметила', 'заметно');
       parsed = {
-        lineA: `Слушай, ${simB.firstName || simB.name}, ты заметил(а), как оживился наш район в последнее время?`,
+        lineA: `Слушай, ${simB.firstName || simB.name}, ${noticeVerb}, как оживился наш район в последнее время?`,
         lineB: `Точно! Вечером здесь особенно уютно — надо почаще выбираться сюда.`,
         rumor: `${simA.name} и ${simB.name} увлечённо обсуждали новости района в ${lotName || 'городе'}.`,
         mode: 'fallback',
@@ -444,6 +461,7 @@ class SimPulseAI {
   }
 
   async generateLotReply({ targetSim, activeSim, lotName, userText, topic = '', tone = '', scene = {} }) {
+    const tPrep0 = Date.now();
     const cfg = this.db.getConfig();
     const toneMap = {
       friendly: 'Тон игрока: дружелюбный и тёплый.',
@@ -460,6 +478,7 @@ class SimPulseAI {
       'Это живой разговор лицом к лицу на участке. Ответ появится в облачке над головой сима (1-2 естественных предложения). Выбери уместное физическое действие в игре: none, hug, flirt, joke, argue, compliment или come_closer.',
       'Верни СТРОГО JSON без markdown: {"reply":"текст реплики","emotion":"happy|flirty|inspired|playful|sad|angry|confident|tense|focused","friendshipDelta":число_от_-10_до_10,"romanceDelta":число_от_-8_до_10,"action":"none|hug|flirt|joke|argue|compliment|come_closer","newFact":"новый важный факт или пустая строка","promise":"договорённость/обещание или пустая строка","followUps":["вариант продолжения 1","вариант 2"]}.',
     ].filter(Boolean).join('\n\n');
+    const prepMs = Date.now() - tPrep0;
 
     const r = await this._callChatCompletions('lot', [
       { role: 'system', content: sys },
@@ -470,19 +489,19 @@ class SimPulseAI {
       const st = this._parseStructuredReply(r.text, userText, 'lot');
       this._recordSideEffects(targetSim, activeSim, lotName, st);
       this._maybeAutoConsolidate(targetSim, activeSim);
-      return { text: st.reply, ...st, mode: 'ai', model: r.model, latencyMs: r.latencyMs };
+      return { text: st.reply, ...st, mode: 'ai', model: r.model, latencyMs: r.latencyMs, prepMs };
     }
-    const fb = this._fallbackReply(targetSim.name, userText, 'lot');
+    const fb = this._fallbackReply(targetSim, userText, 'lot', activeSim);
     const st = this._parseStructuredReply(fb, userText, 'lot');
     this._recordSideEffects(targetSim, activeSim, lotName, st);
     this.db.logUsage({ endpoint: 'lot', model: 'local-fallback', mode: 'fallback', latencyMs: 1, ok: true });
-    return { text: st.reply, ...st, mode: 'fallback', fallbackReason: r.error };
+    return { text: st.reply, ...st, mode: 'fallback', fallbackReason: r.error, latencyMs: 1, prepMs };
   }
 
   async generateAutonomousEvent({ kind, actorSim, activeSim, lotName, gameTime }) {
     const cfg = this.db.getConfig();
     const prompts = {
-      sms: 'Напиши короткое спонтанное сообщение в мессенджер (1-2 предложения), которое ты сам(а) отправляешь игроку первым. Поделись моментом дня или позови встретиться.',
+      sms: 'Напиши короткое спонтанное сообщение в мессенджер (1-2 предложения), которое ты отправляешь игроку по собственной инициативе. Поделись моментом дня или позови встретиться.',
       lot_bubble: 'Вы сейчас на одном участке. Скажи спонтанную живую реплику вслух (1-2 предложения), реагируя на атмосферу участка или настроение.',
       call: 'Ты звонишь игроку по телефону. Напиши короткую приветственную фразу для начала звонка (1 предложение).',
       feed_post: 'Напиши короткий пост для городской соцсети SimPulse (1-2 предложения) о своём дне, настроении или районе, добавь 1-2 русских хэштега.',
@@ -504,7 +523,7 @@ class SimPulseAI {
     const fallbacks = {
       sms: `Привет! Как твой день? Я сейчас рядом с ${lotName || 'центром'}, напиши, если будет минутка!`,
       lot_bubble: 'Какой приятный момент! Хорошо, что мы сегодня здесь пересеклись.',
-      call: 'Привет! Есть пара минут поболтать? Хотел(а) рассказать кое-что интересное.',
+      call: ru.pick(actorSim, 'Привет! Есть пара минут поболтать? Хотел рассказать кое-что интересное.', 'Привет! Есть пара минут поболтать? Хотела рассказать кое-что интересное.', 'Привет! Есть пара минут поболтать? Есть кое-что интересное.'),
       feed_post: `Отличное настроение сегодня в ${lotName || 'городе'} — самое время для новых встреч! #SimPulse #Город`,
     };
     this.db.logUsage({ endpoint: 'autonomous_' + kind, model: 'local-fallback', mode: 'fallback', latencyMs: 1, ok: true });

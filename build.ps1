@@ -57,8 +57,22 @@ if ($LASTEXITCODE -ne 0) { throw "build_package.js failed" }
 Write-Host "[4/4] Packaging SimPulse.ts4script ..."
 $scriptZip = Join-Path $dist "SimPulse.ts4script"
 if (Test-Path $scriptZip) { Remove-Item -Force $scriptZip }
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $root "ts4_script"), $scriptZip)
+$scriptRoot = (Resolve-Path (Join-Path $root "ts4_script")).Path
+$zipStream = [System.IO.File]::Create($scriptZip)
+$archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    Get-ChildItem -Path $scriptRoot -Recurse -File | Where-Object {
+        $_.Extension -eq ".py" -and $_.FullName -notmatch '\\__pycache__\\'
+    } | ForEach-Object {
+        $rel = $_.FullName.Substring($scriptRoot.Length + 1).Replace('\', '/')
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    }
+} finally {
+    $archive.Dispose()
+    $zipStream.Dispose()
+}
 
 Write-Host "Build complete:"
 Get-ChildItem $dist | Select-Object Name, Length

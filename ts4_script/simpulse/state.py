@@ -8,6 +8,7 @@ import uuid
 
 
 from simpulse.paths import get_ts4_docs_dir
+from simpulse import ru_grammar
 
 
 def _default_data_dir():
@@ -38,6 +39,7 @@ DEFAULT_SETTINGS = {
     "ringtone": "Сумеречный перезвон",
     "msgTone": "Мягкий импульс",
     "openMode": "hud_button",
+    "useNativeSimMenu": False,
     "appNotifications": {
         "messages": True,
         "feed": True,
@@ -284,51 +286,52 @@ class SimPulseStore(object):
             self.save()
             return dict(self.data["settings"])
 
-    def _generate_local_reply(self, sim_name, text, context="phone", mood=""):
+    def _generate_local_reply(self, sim_name, text, context="phone", mood="", gender=None, active_gender=None):
         low = (text or "").lower()
-        first = (sim_name or "Сим").split(" ")[0]
+        g = ru_grammar.resolve_gender(gender)
+        ag = ru_grammar.resolve_gender(active_gender)
         if any(w in low for w in ["привет", "здравств", "хай", "добрый"]):
             opts = [
-                "Привет! Рад(а) тебя слышать. Как проходит твой день?",
-                "Привет! Только что вспоминал(а) о тебе — какие планы на сегодня?",
+                ru_grammar.pick(g, "Привет! Рад тебя слышать. Как проходит твой день?", "Привет! Рада тебя слышать. Как проходит твой день?", "Привет! Здорово, что мы на связи. Как проходит твой день?"),
+                ru_grammar.pick(g, "Привет! Только что вспоминал о тебе — какие планы на сегодня?", "Привет! Только что вспоминала о тебе — какие планы на сегодня?", "Привет! Как раз время поболтать — какие планы на сегодня?"),
                 "Добрый день! У меня отличное настроение, рассказывай новости.",
             ]
         elif any(w in low for w in ["как дела", "как ты", "что нового"]):
             opts = [
                 "Всё замечательно! Наслаждаюсь спокойной атмосферой и строю планы на вечер.",
                 "Потихоньку! Много дел, но на хороший разговор время всегда найдётся.",
-                "Лучше не бывает — особенно теперь, когда ты написал(а)!",
+                ru_grammar.pick(ag, "Лучше не бывает — особенно теперь, когда ты написал!", "Лучше не бывает — особенно теперь, когда ты написала!", "Лучше не бывает — особенно приятно получить твоё сообщение!"),
             ]
         elif any(w in low for w in ["кофе", "встрет", "приглаш", "гулят", "гости", "вечер"]):
             opts = [
                 "Звучит здорово! Я с удовольствием присоединюсь, как только освобожусь.",
                 "Отличная идея! Давай пересечёмся поближе к вечеру.",
-                "Я только за! Напиши, когда будешь готов(а).",
+                ru_grammar.pick(ag, "Я только за! Напиши, когда будешь готов.", "Я только за! Напиши, когда будешь готова.", "Я только за! Напиши, когда будет удобно."),
             ]
         elif "?" in low:
             opts = [
                 "Хороший вопрос! Мне кажется, стоит попробовать и посмотреть, что выйдет.",
-                "Если честно, я как раз об этом думал(а). А ты как считаешь?",
+                ru_grammar.pick(g, "Если честно, я как раз об этом думал. А ты как считаешь?", "Если честно, я как раз об этом думала. А ты как считаешь?", "Если честно, эта мысль мне очень близка. А ты как считаешь?"),
                 "Думаю, всё сложится удачно — главное не торопиться.",
             ]
         else:
             if context == "lot":
                 opts = [
-                    "Полностью с тобой согласен(на)! Здесь и правда особая атмосфера.",
+                    ru_grammar.pick(g, "Полностью с тобой согласен! Здесь и правда особая атмосфера.", "Полностью с тобой согласна! Здесь и правда особая атмосфера.", "Полностью поддерживаю! Здесь и правда особая атмосфера."),
                     "Любопытная мысль. Расскажи подробнее, мне очень интересно!",
                     "Ха, точно подмечено! Хорошо, что мы заговорили об этом сейчас.",
                     "Приятно это слышать. Давай ещё немного поболтаем!",
                 ]
             else:
                 opts = [
-                    "Понял(а) тебя! Звучит очень интересно, обязательно обсудим при встрече.",
-                    "Спасибо, что написал(а)! Сохранил(а) себе в заметки, чтобы не забыть.",
+                    ru_grammar.pick(g, "Понял тебя! Звучит очень интересно, обязательно обсудим при встрече.", "Поняла тебя! Звучит очень интересно, обязательно обсудим при встрече.", "Звучит очень интересно, обязательно обсудим при встрече!"),
+                    ru_grammar.pick(g, "Спасибо за сообщение! Сохранил себе в заметки, чтобы не забыть.", "Спасибо за сообщение! Сохранила себе в заметки, чтобы не забыть.", "Спасибо за сообщение! Обязательно запомню."),
                     "Вот это новости! Напиши потом, чем всё закончится.",
-                    "Согласен(на) на все сто. Рад(а), что мы на связи!",
+                    ru_grammar.pick(g, "Согласен на все сто. Рад, что мы на связи!", "Согласна на все сто. Рада, что мы на связи!", "Полностью поддерживаю. Здорово, что мы на связи!"),
                 ]
         return random.choice(opts)
 
-    def send_chat_message(self, thread_id, participants, title, is_group, text, active_sim_name, game_time, lot_name, invite_card=None, attachment=None, simulate_error=False, ai_reply=None, ai_replies=None):
+    def send_chat_message(self, thread_id, participants, title, is_group, text, active_sim_name, game_time, lot_name, invite_card=None, attachment=None, simulate_error=False, ai_reply=None, ai_replies=None, active_sim_gender=None):
         with self.lock:
             if simulate_error:
                 return {"ok": False, "error": "Тестовая ошибка отправки. Текст сохранён — нажмите «Повторить»."}
@@ -366,7 +369,7 @@ class SimPulseStore(object):
                 responder = participants[0] if not is_group else random.choice(participants)
                 incoming_list = [{
                     "responder": responder,
-                    "text": self._generate_local_reply(responder.get("name", "Собеседник"), text, context="phone"),
+                    "text": self._generate_local_reply(responder.get("name", "Собеседник"), text, context="phone", gender=responder.get("gender"), active_gender=active_sim_gender),
                     "mode": "fallback",
                 }]
 
@@ -374,7 +377,7 @@ class SimPulseStore(object):
                 responder = (item or {}).get("responder") or (participants[0] if participants else {"id": "demo", "name": "Собеседник"})
                 r_name = responder.get("name", "Собеседник")
                 r_id = str(responder.get("id", "demo"))
-                reply_text = (item or {}).get("text") or self._generate_local_reply(r_name, text, context="phone")
+                reply_text = (item or {}).get("text") or self._generate_local_reply(r_name, text, context="phone", gender=responder.get("gender"), active_gender=active_sim_gender)
                 reply_mode = (item or {}).get("mode", "fallback")
                 promise_txt = (item or {}).get("promise", "")
                 reply_msg = {
@@ -435,7 +438,7 @@ class SimPulseStore(object):
             self.save()
             return th
 
-    def send_lot_say(self, targets, text, active_sim_name, game_time, lot_name, ai_replies=None):
+    def send_lot_say(self, targets, text, active_sim_name, game_time, lot_name, ai_replies=None, active_sim_gender=None):
         with self.lock:
             now = int(time.time())
             bubbles = []
@@ -446,7 +449,7 @@ class SimPulseStore(object):
                 r_name = t.get("name", "Сим")
                 r_id = str(t.get("id", "demo"))
                 ar = by_sim.get(r_id)
-                reply_text = (ar or {}).get("text") or self._generate_local_reply(r_name, text, context="lot")
+                reply_text = (ar or {}).get("text") or self._generate_local_reply(r_name, text, context="lot", gender=t.get("gender"), active_gender=active_sim_gender)
                 reply_mode = (ar or {}).get("mode", "fallback")
                 promise_txt = (ar or {}).get("promise", "")
                 if promise_txt:

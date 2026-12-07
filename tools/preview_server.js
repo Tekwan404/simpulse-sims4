@@ -22,18 +22,18 @@ const state = {
     clock: { dayShort: 'Вс', dayFull: 'Воскресенье', timeStr: '20:07', hour: 20, minute: 7, isPaused: false, speed: 2 },
     lot: { name: 'Виллоу Крик · Центральный парк', world: 'Виллоу Крик' },
     activeSim: {
-      id: '719194508495159311', name: 'Sofia Ervin', firstName: 'Sofia', mood: 'Внимательность',
+      id: '719194508495159311', name: 'Sofia Ervin', firstName: 'Sofia', gender: 'female', mood: 'Внимательность',
       funds: 6732, traits: ['Амбициозная', 'Гурман', 'Творческая'],
       bio: 'Активный персонаж вашей семьи в The Sims 4.', accent: '#f472b6',
       screenX: 0.34, screenY: 0.48, onScreen: true,
     },
     contacts: [
-      { id: 'sim_1', name: 'Елена Соколова', firstName: 'Елена', mood: 'Счастье', onLot: true, distance: 2.1, inChatGroup: true, friendship: 74, romance: 18, traits: ['Весёлая', 'Меломанка'], bio: 'Обожает уютные кофейни и прогулки в парке.', accent: '#ec6b8a', screenX: 0.64, screenY: 0.44, onScreen: true },
-      { id: 'sim_2', name: 'Марк Громов', firstName: 'Марк', mood: 'Уверенность', onLot: true, distance: 14.8, inChatGroup: false, friendship: 62, romance: 0, traits: ['Мастер', 'Гурман'], bio: 'Играет в шахматы в парке по вечерам.', accent: '#46b99c', screenX: 0.78, screenY: 0.42, onScreen: true },
-      { id: 'sim_3', name: 'Алиса Ветрова', firstName: 'Алиса', mood: 'Вдохновение', onLot: false, distance: null, inChatGroup: false, friendship: 51, romance: 5, traits: ['Книжный червь'], bio: 'Журналистка из Сан Мишуно.', accent: '#9b72f2', screenX: 0.36, screenY: 0.42, onScreen: false },
+      { id: 'sim_1', name: 'Елена Соколова', firstName: 'Елена', gender: 'female', mood: 'Счастье', onLot: true, distance: 2.1, inChatGroup: true, friendship: 74, romance: 18, traits: ['Весёлая', 'Меломанка'], bio: 'Обожает уютные кофейни и прогулки в парке.', accent: '#ec6b8a', screenX: 0.64, screenY: 0.44, onScreen: true },
+      { id: 'sim_2', name: 'Марк Громов', firstName: 'Марк', gender: 'male', mood: 'Уверенность', onLot: true, distance: 14.8, inChatGroup: false, friendship: 62, romance: 0, traits: ['Мастер', 'Гурман'], bio: 'Играет в шахматы в парке по вечерам.', accent: '#46b99c', screenX: 0.78, screenY: 0.42, onScreen: true },
+      { id: 'sim_3', name: 'Алиса Ветрова', firstName: 'Алиса', gender: 'female', mood: 'Вдохновение', onLot: false, distance: null, inChatGroup: false, friendship: 51, romance: 5, traits: ['Книжный червь'], bio: 'Журналистка из Сан Мишуно.', accent: '#9b72f2', screenX: 0.36, screenY: 0.42, onScreen: false },
     ],
   },
-  settings: { animations: true, bubbleSize: 'medium', bubbleDuration: 12, textSpeed: 1.0, bubbleOpacity: 0.94, topNotifications: true, phoneTheme: 'midnight', phoneCase: 'titanium', soundEnabled: false, language: 'ru' },
+  settings: { animations: true, bubbleSize: 'medium', bubbleDuration: 12, textSpeed: 1.0, bubbleOpacity: 0.94, topNotifications: true, phoneTheme: 'midnight', phoneCase: 'titanium', soundEnabled: false, language: 'ru', useNativeSimMenu: false },
   threads: {},
   diary: [
     { id: 'demo-1', simIds: ['sim_2'], simNames: ['Марк Громов'], source: 'lot', text: 'Отличная партия в шахматы!', replyText: 'Спасибо, в следующий раз сыграем реванш.', timestamp: Math.floor(Date.now() / 1000) - 3600, gameTime: 'Вс 19:10', lotName: 'Центральный парк', isDemo: true }
@@ -70,6 +70,20 @@ http.createServer((req, res) => {
   const readBody = (cb) => { let d = ''; req.on('data', c => d += c); req.on('end', () => { try { cb(JSON.parse(d || '{}')); } catch { cb({}); } }); };
   const sendJson = (o) => { const b = Buffer.from(JSON.stringify(o), 'utf8'); res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(b); };
 
+  if (url.startsWith('/api/portrait/')) {
+    const id = url.slice('/api/portrait/'.length).replace(/\.jpg$/i, '');
+    // Serve a minimal valid JPEG for sim_1 & activeSim; 404 for sim_2 to test initials fallback
+    if (id === 'sim_1' || id === '719194508495159311') {
+      const tinyJpg = Buffer.from(
+        '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=',
+        'base64'
+      );
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' });
+      return res.end(tinyJpg);
+    }
+    res.writeHead(404);
+    return res.end();
+  }
   if (url === '/api/state') {
     const ev = state.events.splice(0);
     return sendJson({ ...state, events: ev });
@@ -192,7 +206,7 @@ http.createServer((req, res) => {
     setTimeout(() => {
       const now = Math.floor(Date.now() / 1000);
       const bubbles = (b.targets || []).map((t, i) => {
-        const rText = 'Замечательный вечер в Виллоу Крик! Рад(а) пообщаться с тобой лично и обсудить планы.';
+        const rText = 'Замечательный вечер в Виллоу Крик! Очень рада пообщаться с тобой лично и обсудить планы.';
         state.diary.unshift({ id: 'dl' + now + i, simIds: [t.id], simNames: [t.name], source: 'lot', text: b.text, replyText: rText, replyAuthor: t.name, timestamp: now, gameTime: 'Вс 20:08', lotName: state.game.lot.name, isDemo: false });
         return { id: 'b' + Date.now() + i, simId: t.id, simName: t.name, text: rText, emotion: 'happy', friendshipDelta: 3, followUps: ['Пойдём за кофе?', 'Как твои дела?'] };
       });
@@ -211,7 +225,7 @@ http.createServer((req, res) => {
       const rText = 'Привет! Очень рада твоему сообщению — давай встретимся у фонтана в парке!';
       const reply = { id: 'r' + now, senderId: p.id, senderName: p.name, text: rText, timeLabel: '20:07', ts: now + 1 };
       th.messages.push(reply);
-      sendJson({ ok: true, thread: th, replies: [reply] });
+      sendJson({ ok: true, thread: th, replies: [reply], timings: { totalMs: aiDelayMs } });
     }, aiDelayMs);
   });
 
@@ -226,6 +240,8 @@ http.createServer((req, res) => {
   <button id="qa-cfg-dual" style="padding:3px 7px;cursor:pointer;">6. Cfg Dual+Motion Spd2</button>
   <button id="qa-call-confirm" style="padding:3px 7px;cursor:pointer;">7. Call Confirm</button>
   <button id="qa-call-fail" style="padding:3px 7px;cursor:pointer;">8. Call Fail</button>
+  <button id="qa-open-settings" style="padding:3px 7px;cursor:pointer;">9. Mod Settings</button>
+  <button id="qa-open-slow-dm" style="padding:3px 7px;cursor:pointer;">10. Slow DM (1.8s)</button>
   <span id="qa-status" style="margin-left:6px;color:#9ec5ff;">ready</span>
 </div>
 <script>
@@ -242,7 +258,8 @@ window.addEventListener('load', () => {
     });
     const hasMenu = !!document.querySelector('.sim-radial-stage');
     const ta = document.getElementById('say-textarea');
-    st.textContent = 'spd=' + clk.speed + ' paused=' + clk.isPaused + ' menu=' + hasMenu + ' ta=' + (ta ? ta.value.length : '-') + ' bubbles=[' + bs.join('; ') + ']';
+    const nativeMenu = !!(app.state.settings && app.state.settings.useNativeSimMenu);
+    st.textContent = 'spd=' + clk.speed + ' paused=' + clk.isPaused + ' nativeMenu=' + nativeMenu + ' menu=' + hasMenu + ' ta=' + (ta ? ta.value.length : '-') + ' bubbles=[' + bs.join('; ') + ']';
   };
   setInterval(upd, 150);
   document.getElementById('qa-open-distant').onclick = (e) => { e.stopPropagation(); const a=window.__SimPulseApp; a.openSimMenu(a.state.game.contacts[1]); };
@@ -253,6 +270,26 @@ window.addEventListener('load', () => {
   document.getElementById('qa-cfg-dual').onclick = async (e) => { e.stopPropagation(); await postCfg({speed:2, approachMode:'immediate', aiDelayMs:1200, simMotion:true}); await window.__SimPulseApp.refreshState(); };
   document.getElementById('qa-call-confirm').onclick = async (e) => { e.stopPropagation(); await postCfg({callMode:'confirm'}); const a=window.__SimPulseApp; a.triggerIncomingCall(a.state.game.contacts[0]); };
   document.getElementById('qa-call-fail').onclick = async (e) => { e.stopPropagation(); await postCfg({callMode:'fail'}); const a=window.__SimPulseApp; a.triggerIncomingCall(a.state.game.contacts[0]); };
+  document.getElementById('qa-open-settings').onclick = (e) => {
+    e.stopPropagation();
+    const a = window.__SimPulseApp;
+    a.ui.settingsOpen = true;
+    a.renderSettingsPanel();
+  };
+  document.getElementById('qa-open-slow-dm').onclick = async (e) => {
+    e.stopPropagation();
+    await postCfg({aiDelayMs: 1800});
+    const a = window.__SimPulseApp;
+    const c = a.state.game.contacts[0];
+    const tid = 'dm_' + c.id;
+    if (!a.state.threads[tid]) {
+      a.state.threads[tid] = { id: tid, title: c.name, isGroup: false, participants: [c], unread: 0, messages: [] };
+    }
+    a.togglePhone(true);
+    if (a.ui.phoneLockTimer) { clearTimeout(a.ui.phoneLockTimer); a.ui.phoneLockTimer = null; }
+    a.ui.phoneStack = [{ screen: 'home' }, { screen: 'chats' }, { screen: 'chat', threadId: tid }];
+    a.renderPhone();
+  };
 });
 </script>`;
     const html = fs.readFileSync(path.join(uiDir, 'index.html'), 'utf8')

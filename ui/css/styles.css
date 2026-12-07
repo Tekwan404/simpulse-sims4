@@ -952,12 +952,16 @@ input, textarea {
   padding: 0 4px;
 }
 .msg-bubble {
-  padding: 8px 11px;
+  padding: 8px 12px;
   border-radius: 15px;
   font-size: 12px;
   line-height: 1.38;
   word-break: break-word;
+  white-space: normal;
+}
+.msg-text {
   white-space: pre-wrap;
+  word-break: break-word;
 }
 .msg-wrap.me .msg-bubble {
   background: linear-gradient(135deg, #4787ff, #6b5bff);
@@ -997,6 +1001,10 @@ input, textarea {
   padding: 5px 10px 4px;
   overflow-x: auto;
   flex-shrink: 0;
+  scrollbar-width: none;
+}
+.chat-quick-bar::-webkit-scrollbar {
+  display: none;
 }
 .quick-chip {
   padding: 4px 9px;

@@ -185,6 +185,50 @@ window.SimPulsePhoneApps = (function () {
       </div>`;
   }
 
+  function renderChatMessagesHtml(app, threadId) {
+    const th = (app.state.threads || {})[threadId];
+    if (!th) return '';
+    const p0 = (th.participants && th.participants[0]) || { id: 'demo_elena', name: th.title, accent: '#5b8def' };
+    const serverMsgs = th.messages || [];
+    const pendingMsgs = (app.ui.chatPending && app.ui.chatPending[threadId]) || [];
+    const msgs = serverMsgs.concat(pendingMsgs);
+    const isTyping = !!(app.ui.chatTyping && app.ui.chatTyping[threadId]);
+
+    const msgsHtml = msgs.length
+      ? msgs.map(m => {
+          const isMe = m.senderId === 'active';
+          let statusHtml = '';
+          if (isMe) {
+            if (m.status === 'pending') {
+              statusHtml = '<span style="color:#9ec5ff;">· ⏳ Ожидание ответа…</span>';
+            } else if (m.status === 'failed') {
+              statusHtml = '<span style="color:#ff8a9b;">· ⚠ Не отправлено</span>';
+            } else {
+              statusHtml = '· Доставлено';
+            }
+          }
+          const retryRow = (isMe && m.status === 'failed')
+            ? `<div style="margin-top:4px;display:flex;align-items:center;gap:6px;font-size:10.5px;color:#ffb3be;">
+                 <span>${esc(m.errorText || 'Не удалось отправить реплику.')}</span>
+                 <button class="btn btn-sm btn-danger" style="padding:2px 8px;font-size:10.5px;" data-act="chat-retry-msg" data-thread="${esc(threadId)}" data-msg-id="${esc(m.id)}">↻ Повторить</button>
+               </div>`
+            : '';
+          return `
+            <div class="msg-wrap ${isMe ? 'me' : 'other'}" data-msg-id="${esc(m.id)}">
+              ${(!isMe && th.isGroup) ? `<div class="msg-author">${esc(m.senderName)}</div>` : ''}
+              <div class="msg-bubble" ${m.status === 'failed' ? 'style="opacity:0.82;border:1px solid rgba(255,92,114,0.6);"' : ''}><div class="msg-text">${esc((m.text || '').trim())}</div>${m.attachment ? `<div class="invite-card">🖼 Фото: <b>${esc(m.attachment.title)}</b></div>` : ''}${m.inviteCard ? `<div class="invite-card">📍 <b>Приглашение:</b> ${esc(m.inviteCard.lot)}<div style="font-size:10px;color:var(--text-dim);margin-top:2px;">Статус: Принято (локально)</div></div>` : ''}</div>
+              <div class="msg-meta">${esc(m.timeLabel || '')} ${statusHtml}${m.friendshipDelta ? ` · ${m.friendshipDelta > 0 ? '💚+' : '💔'}${m.friendshipDelta}` : ''}${m.romanceDelta ? ` · 💗+${m.romanceDelta}` : ''}</div>
+              ${retryRow}
+            </div>`;
+        }).join('')
+      : `<div class="chat-empty">
+           <div class="avatar xl">${I.avatarSvg(th.title, p0.accent, th.isGroup ? null : p0.id)}</div>
+           <div style="font-size:14px;font-weight:700;color:#fff;">${esc(th.title)}</div>
+           <div style="font-size:11.5px;">${th.isGroup ? `Участники: ${th.participants.map(p => esc(p.name)).join(', ')}` : 'Напишите первую реплику — она сохранится в дневнике.'}</div>
+         </div>`;
+    return `${msgsHtml}${isTyping ? `<div class="typing-pill">Собеседник отвечает…</div>` : ''}`;
+  }
+
   function renderChatThread(app, threadId) {
     const th = (app.state.threads || {})[threadId];
     if (!th) return renderMessagesInbox(app);
@@ -192,27 +236,6 @@ window.SimPulsePhoneApps = (function () {
     const msgs = th.messages || [];
     const draft = app.ui.chatDrafts[threadId] || '';
     const errText = app.ui.chatErrors[threadId] || '';
-    const isTyping = !!app.ui.chatTyping[threadId];
-
-    const msgsHtml = msgs.length
-      ? msgs.map(m => {
-          const isMe = m.senderId === 'active';
-          return `
-            <div class="msg-wrap ${isMe ? 'me' : 'other'}">
-              ${(!isMe && th.isGroup) ? `<div class="msg-author">${esc(m.senderName)}</div>` : ''}
-              <div class="msg-bubble">
-                ${esc(m.text)}
-                ${m.attachment ? `<div class="invite-card">🖼 Фото: <b>${esc(m.attachment.title)}</b></div>` : ''}
-                ${m.inviteCard ? `<div class="invite-card">📍 <b>Приглашение:</b> ${esc(m.inviteCard.lot)}<div style="font-size:10px;color:var(--text-dim);margin-top:2px;">Статус: Принято (локально)</div></div>` : ''}
-              </div>
-              <div class="msg-meta">${esc(m.timeLabel || '')} ${isMe ? '· Доставлено' : ''}${m.friendshipDelta ? ` · ${m.friendshipDelta > 0 ? '💚+' : '💔'}${m.friendshipDelta}` : ''}${m.romanceDelta ? ` · 💗+${m.romanceDelta}` : ''}</div>
-            </div>`;
-        }).join('')
-      : `<div class="chat-empty">
-           <div class="avatar xl">${I.avatarSvg(th.title, p0.accent)}</div>
-           <div style="font-size:14px;font-weight:700;color:#fff;">${esc(th.title)}</div>
-           <div style="font-size:11.5px;">${th.isGroup ? `Участники: ${th.participants.map(p => esc(p.name)).join(', ')}` : 'Напишите первую реплику — она сохранится в дневнике.'}</div>
-         </div>`;
 
     return `
       ${statusBar(app)}
@@ -223,8 +246,7 @@ window.SimPulsePhoneApps = (function () {
           extraHtml: !th.isGroup ? `<button class="icon-btn" data-act="open-sheet" data-sheet="gift" title="Подарок / перевод (Демо)">🎁</button>` : ''
         })}
         <div class="chat-messages" id="chat-scroll-box">
-          ${msgsHtml}
-          ${isTyping ? `<div class="typing-pill">Печатает…</div>` : ''}
+          ${renderChatMessagesHtml(app, threadId)}
         </div>
         ${errText ? `
           <div style="margin:0 10px 6px;padding:7px 10px;border-radius:11px;background:rgba(255,92,114,0.18);border:1px solid rgba(255,92,114,0.45);font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:6px;">
@@ -238,7 +260,7 @@ window.SimPulsePhoneApps = (function () {
             return chips.map(ch => `<button class="quick-chip" data-act="chat-quick" data-text="${esc(ch)}">${esc(ch)}</button>`).join('');
           })()}
           <button class="quick-chip" data-act="chat-invite" data-thread="${esc(threadId)}">📍 Пригласить</button>
-          <button class="quick-chip" data-act="chat-sim-error" data-thread="${esc(threadId)}" title="Проверить сохранение ввода при ошибке">⚠ Тест ошибки</button>
+          <button class="quick-chip" data-act="chat-sim-error" data-thread="${esc(threadId)}" title="Проверить кнопку «Повторить» при ошибке">⚠ Тест ошибки</button>
         </div>
         <div class="chat-composer">
           <button class="icon-btn" data-act="open-sheet" data-sheet="attach" title="Вложить фото">📎</button>
@@ -949,6 +971,7 @@ window.SimPulsePhoneApps = (function () {
     renderHome,
     renderMore,
     renderMessagesInbox,
+    renderChatMessagesHtml,
     renderChatThread,
     renderContacts,
     renderCamera,

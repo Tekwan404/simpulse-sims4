@@ -79,7 +79,7 @@ window.SimPulseWorldUI = (function () {
                 <div class="avatar sm">${I.avatarSvg(c.name, c.accent, c.id)}</div>
                 <div style="text-align:left;min-width:0;flex:1;">
                   <div class="row-title">${esc(c.firstName || c.name)}</div>
-                  <div class="row-sub">${on ? '✓ Выбран(а)' : 'Нажмите'}</div>
+                  <div class="row-sub">${on ? '✓ В группе' : 'Нажмите'}</div>
                 </div>
               </button>`;
           }).join('')}
@@ -478,7 +478,7 @@ window.SimPulseWorldUI = (function () {
       const selVoice = (app.state.settings && app.state.settings.selectedVoice) || voices[0];
       bodyHtml = `
         <div class="card" style="display:flex;align-items:center;gap:12px;">
-          <div class="avatar lg">${I.avatarSvg(sim.name, sim.accent)}</div>
+          <div class="avatar lg">${I.avatarSvg(sim.name, sim.accent, sim.id)}</div>
           <div>
             <div style="font-size:16px;font-weight:700;">${esc(sim.name)}</div>
             <div style="font-size:11.5px;color:var(--text-dim);">Черты: ${esc((sim.traits || []).join(' · '))}</div>
@@ -545,7 +545,7 @@ window.SimPulseWorldUI = (function () {
     return `
       <div style="padding:14px 18px;border-bottom:1px solid rgba(255,255,255,0.1);display:flex;align-items:center;justify-content:space-between;background:rgba(16,24,44,0.95);flex-shrink:0;">
         <div style="display:flex;align-items:center;gap:11px;">
-          <div class="avatar">${I.avatarSvg(sim.name, sim.accent)}</div>
+          <div class="avatar">${I.avatarSvg(sim.name, sim.accent, sim.id)}</div>
           <div>
             <div style="font-size:16px;font-weight:700;">${esc(sim.name)}</div>
             <div style="font-size:11px;color:var(--text-dim);">Профиль, связи и память · SimPulse</div>
@@ -594,6 +594,20 @@ window.SimPulseWorldUI = (function () {
         </div>
       </div>
       <div style="flex:1;overflow-y:auto;padding:12px 16px;display:flex;flex-direction:column;gap:10px;">
+        <!-- Круговое меню и управление -->
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <b>Круговое меню и управление</b><span class="live-pill">● Работает</span>
+          </div>
+          <div class="toggle-row">
+            <div>
+              <div>Штатное круговое меню сима</div>
+              <div style="font-size:10.5px;color:var(--text-dim);">Вкл — обычный клик открывает меню The Sims 4; Выкл — меню SimPulse</div>
+            </div>
+            <button class="switch ${s.useNativeSimMenu ? 'on' : ''}" id="toggle-native-sim-menu" data-act="toggle-setting" data-key="useNativeSimMenu"></button>
+          </div>
+        </div>
+
         <!-- Облачка (ALL LIVE controls!) -->
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
@@ -729,11 +743,15 @@ window.SimPulseWorldUI = (function () {
     const distStr = (typeof pa.distance === 'number') ? `· ${pa.distance.toFixed(1)} м` : '';
 
     if (pa.status === 'failed') {
+      const rawReason = String(pa.failedReason || '').trim();
+      const titleText = !rawReason
+        ? 'Не удалось подойти к симу'
+        : (rawReason.indexOf('Не удалось подойти к симу') === 0 ? rawReason : `Не удалось подойти к симу: ${rawReason}`);
       return `
         <div class="approach-banner failed hit-target">
           <div class="approach-dot"></div>
           <div class="approach-main">
-            <div class="approach-title">${esc(pa.failedReason || 'Не удалось начать разговор')}</div>
+            <div class="approach-title">${esc(titleText)}</div>
             <div class="approach-draft">Черновик сохранён: «${esc(pa.text)}»</div>
           </div>
           <div class="approach-actions">

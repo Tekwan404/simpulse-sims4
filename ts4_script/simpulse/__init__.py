@@ -4,8 +4,25 @@ import os
 import queue
 import threading
 import time
+import traceback
 
+from simpulse.paths import get_ts4_docs_dir
 from simpulse.state import SimPulseStore
+
+
+def _boot_log(msg):
+    """Lightweight diagnostic boot logger to SimPulseData/boot.log (never raises)."""
+    try:
+        docs = get_ts4_docs_dir()
+        data_dir = os.path.join(docs, "SimPulseData")
+        if not os.path.isdir(data_dir):
+            os.makedirs(data_dir)
+        log_path = os.path.join(data_dir, "boot.log")
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write("[{}] {}\n".format(ts, msg))
+    except Exception:
+        pass
 from simpulse.game_bridge import GameBridge
 from simpulse.http_server import SimPulseHTTPServer
 from simpulse.overlay_launcher import OverlayLauncher
@@ -107,13 +124,53 @@ def hook_camera_updates(runtime):
         return False
 
 
+def _build_exact_command_wrapper(orig, interceptor):
+    """Builds a wrapper whose Python 3.7 inspect.getfullargspec() matches `orig` bit-for-bit.
+
+    CRITICAL for The Sims 4 `sims4.commands.Command`: in Python 3.7, `inspect.getfullargspec`
+    does NOT follow `@functools.wraps`, so `def wrapper(*args, **kwargs)` strips `_connection`
+    and all type annotations (breaking native pie menu / phone commands). Dynamically compiling
+    a wrapper with the exact parameter list, defaults, and annotations fixes this completely.
+    """
+    import inspect
+    spec = inspect.getfullargspec(orig)
+    params = list(spec.args)
+    if spec.varargs:
+        params.append("*" + spec.varargs)
+    if spec.kwonlyargs:
+        if not spec.varargs:
+            params.append("*")
+        params.extend(spec.kwonlyargs)
+    if spec.varkw:
+        params.append("**" + spec.varkw)
+
+    call_pos = list(spec.args)
+    if spec.varargs:
+        call_pos.append("*" + spec.varargs)
+    call_kw = ["{0}={0}".format(k) for k in spec.kwonlyargs]
+    if spec.varkw:
+        call_kw.append("**" + spec.varkw)
+
+    sig_str = ", ".join(params)
+    call_str = ", ".join(call_pos + call_kw)
+    src = "def _wrapped({sig}):\n    return _interceptor({call})\n".format(sig=sig_str, call=call_str)
+    ns = {"_interceptor": interceptor}
+    exec(src, ns)
+    fn = ns["_wrapped"]
+    fn.__name__ = getattr(orig, "__name__", "_wrapped")
+    fn.__doc__ = getattr(orig, "__doc__", None)
+    fn.__defaults__ = getattr(orig, "__defaults__", None)
+    fn.__kwdefaults__ = getattr(orig, "__kwdefaults__", None)
+    fn.__annotations__ = dict(getattr(orig, "__annotations__", {}) or {})
+    return fn
+
+
 def hook_sim_click(runtime):
-    """Hooks clicking another Sim in the 3D world to open the SimPulse Radial Menu directly while never blocking ground/object clicks."""
+    """Hooks clicking another Sim in the 3D world to open SimPulse Radial Menu while preserving 100% native TS4 pie menu support."""
     global _orig_generate_choices, _sim_click_hooked, _last_intercepted_sim_choice
     if not IN_TS4 or _sim_click_hooked:
         return False
     try:
-        import functools
         import time
         from server_commands import interaction_commands
         try:
@@ -122,14 +179,32 @@ def hook_sim_click(runtime):
             PickType = None
         orig = getattr(interaction_commands, "generate_choices", None)
         if orig is None:
+            _boot_log("hook_sim_click: generate_choices not found")
             return False
         _orig_generate_choices = orig
 
-        @functools.wraps(orig)
-        def _simpulse_generate_choices(*args, **kwargs):
+        import inspect
+        orig_spec = inspect.getfullargspec(orig)
+        arg_idx = {name: i for i, name in enumerate(orig_spec.args)}
+        _boot_log("hook_sim_click: orig spec args={} kwonly={}".format(orig_spec.args, orig_spec.kwonlyargs))
+
+        def _get_arg(name, args, kwargs, default=None):
+            if name in kwargs:
+                return kwargs[name]
+            idx = arg_idx.get(name)
+            if idx is not None and idx < len(args):
+                return args[idx]
+            return default
+
+        def _interceptor(*args, **kwargs):
             global _last_intercepted_sim_choice
             try:
-                pick_type = kwargs.get("pick_type") if "pick_type" in kwargs else (args[1] if len(args) > 1 else None)
+                use_native = bool(runtime.store.data.get("settings", {}).get("useNativeSimMenu", False))
+                if use_native:
+                    runtime.store.push_event("close_sim_menu", {"reason": "native_mode", "ts": time.time()})
+                    return _orig_generate_choices(*args, **kwargs)
+
+                pick_type = _get_arg("pick_type", args, kwargs, None)
                 is_world_sim_pick = True
                 if PickType is not None and pick_type is not None:
                     try:
@@ -139,8 +214,10 @@ def hook_sim_click(runtime):
                     except Exception:
                         pass
 
-                if is_world_sim_pick and time.time() >= _native_sim_menu_bypass_until and not kwargs.get("shift", False):
-                    raw_tid = kwargs.get("target_id") if "target_id" in kwargs else (args[0] if len(args) > 0 else None)
+                is_shift = bool(_get_arg("shift", args, kwargs, False))
+
+                if is_world_sim_pick and time.time() >= _native_sim_menu_bypass_until and not is_shift:
+                    raw_tid = _get_arg("target_id", args, kwargs, None)
                     if raw_tid is not None:
                         raw_tid = getattr(raw_tid, "target_id", raw_tid)
                         client = services.client_manager().get_first_client()
@@ -160,17 +237,23 @@ def hook_sim_click(runtime):
                                 runtime.bridge.on_sim_menu_triggered(obj)
                                 return True
 
-                # Non-Sim click (ground, object, active Sim, portrait, etc.): close SimPulse radial menu and pass straight to TS4!
+                # Non-Sim click (ground, object, active Sim, portrait, shift-click, or temp bypass): close SimPulse menu and open native TS4 choices!
                 runtime.store.push_event("close_sim_menu", {"reason": "world_click", "ts": time.time()})
-            except Exception:
-                pass
+            except Exception as exc:
+                try:
+                    runtime.bridge.log_diagnostic("sim_click_hook", "interactions.choices", "hook_error", str(exc), "Ошибка хука клика по симу")
+                except Exception:
+                    pass
             return _orig_generate_choices(*args, **kwargs)
 
-        sims4.commands.Command("interactions.choices", command_type=sims4.commands.CommandType.Live)(_simpulse_generate_choices)
-        interaction_commands.generate_choices = _simpulse_generate_choices
+        wrapper = _build_exact_command_wrapper(orig, _interceptor)
+        sims4.commands.Command("interactions.choices", command_type=sims4.commands.CommandType.Live)(wrapper)
+        interaction_commands.generate_choices = wrapper
         _sim_click_hooked = True
+        _boot_log("hook_sim_click: hooked=True")
         return True
     except Exception:
+        _boot_log("hook_sim_click ERROR:\n" + traceback.format_exc())
         return False
 
 
@@ -179,7 +262,6 @@ def hook_native_phone_button(runtime):
     if not IN_TS4 or _phone_hooked:
         return False
     try:
-        import functools
         import time
         from server_commands import interaction_commands
         orig = getattr(interaction_commands, "generate_phone_choices", None)
@@ -187,8 +269,7 @@ def hook_native_phone_button(runtime):
             return False
         _orig_generate_phone_choices = orig
 
-        @functools.wraps(orig)
-        def _simpulse_phone_choices(*args, **kwargs):
+        def _interceptor(*args, **kwargs):
             if time.time() < _native_phone_bypass_until:
                 return _orig_generate_phone_choices(*args, **kwargs)
             try:
@@ -197,11 +278,14 @@ def hook_native_phone_button(runtime):
                 pass
             return True
 
-        sims4.commands.Command("interactions.phone_choices", command_type=sims4.commands.CommandType.Live)(_simpulse_phone_choices)
-        interaction_commands.generate_phone_choices = _simpulse_phone_choices
+        wrapper = _build_exact_command_wrapper(orig, _interceptor)
+        sims4.commands.Command("interactions.phone_choices", command_type=sims4.commands.CommandType.Live)(wrapper)
+        interaction_commands.generate_phone_choices = wrapper
         _phone_hooked = True
+        _boot_log("hook_native_phone_button: hooked=True")
         return True
     except Exception:
+        _boot_log("hook_native_phone_button ERROR:\n" + traceback.format_exc())
         return False
 
 
@@ -213,7 +297,7 @@ class SimPulseRuntime(object):
         self.backend_launcher = BackendLauncher(port=41938)
         self.backend = BackendClient(self.store.data["settings"].get("backendUrl", "http://127.0.0.1:41938"))
         self.portraits = PortraitCache()
-        self.autonomy = SimAutonomyEngine(self.store, self.bridge, self.backend)
+        self.autonomy = SimAutonomyEngine(self.store, self.bridge, self.backend, main_thread_async=self.run_on_main_thread_async)
         self._main_queue = queue.Queue()
         self._alarm_handle = None
         self._server = None
@@ -238,6 +322,21 @@ class SimPulseRuntime(object):
         done.wait(0.35)
         return box["result"]
 
+    def run_on_main_thread_async(self, fn):
+        """Non-blocking fire-and-forget enqueue onto TS4 main thread (zero HTTP response latency)."""
+        if not IN_TS4:
+            try:
+                fn()
+            except Exception:
+                pass
+            return
+        def _job():
+            try:
+                fn()
+            except Exception:
+                pass
+        self._main_queue.put(_job)
+
     def _tick_main_thread(self, _handle):
         try:
             for _ in range(16):
@@ -261,6 +360,7 @@ class SimPulseRuntime(object):
         if self._started:
             return
         self._started = True
+        _boot_log("start_services: starting HTTP server on 127.0.0.1:41937")
         set_menu_callback(self.bridge.on_sim_menu_triggered)
         _, ui_dir = self.launcher.find_overlay_paths()
         if not ui_dir:
@@ -272,14 +372,17 @@ class SimPulseRuntime(object):
             host="127.0.0.1",
             port=41937,
             main_thread_runner=self.run_on_main_thread,
+            main_thread_async=self.run_on_main_thread_async,
             backend=self.backend,
             portraits=self.portraits,
             autonomy=self.autonomy,
         )
         self._server.start()
         atexit.register(self.shutdown)
+        _boot_log("start_services: HTTP server listening (ui_dir={})".format(ui_dir))
 
     def on_zone_ready(self):
+        _boot_log("on_zone_ready: enter")
         self.start_services()
         inject_sim_affordance()
         hook_native_phone_button(self)
@@ -300,7 +403,8 @@ class SimPulseRuntime(object):
                     repeating=True,
                 )
             except Exception:
-                pass
+                _boot_log("on_zone_ready alarm ERROR:\n" + traceback.format_exc())
+        _boot_log("on_zone_ready: done")
 
     def shutdown(self):
         try:
@@ -318,6 +422,7 @@ class SimPulseRuntime(object):
             pass
 
 
+_boot_log("module import: IN_TS4={}".format(IN_TS4))
 _runtime = SimPulseRuntime()
 
 if IN_TS4:
@@ -337,7 +442,19 @@ if IN_TS4:
 
     InstanceManager.load_data_into_class_instances = _simpulse_load_data
 
-    # Hook Zone loading finished to launch overlay + start refresh loop
+    # Hook Zone spin-up AND loading screen finished so SimPulse always starts even when game loads unfocused
+    _orig_zone_spin_up = getattr(Zone, "do_zone_spin_up", None)
+    if _orig_zone_spin_up is not None:
+        def _simpulse_zone_spin_up(self, *args, **kwargs):
+            res = _orig_zone_spin_up(self, *args, **kwargs)
+            try:
+                _runtime.on_zone_ready()
+            except Exception:
+                _boot_log("_simpulse_zone_spin_up ERROR:\n" + traceback.format_exc())
+            return res
+
+        Zone.do_zone_spin_up = _simpulse_zone_spin_up
+
     _orig_zone_ready = Zone.on_loading_screen_animation_finished
 
     def _simpulse_zone_ready(self, *args, **kwargs):
@@ -345,7 +462,8 @@ if IN_TS4:
         try:
             _runtime.on_zone_ready()
         except Exception:
-            pass
+            _boot_log("_simpulse_zone_ready ERROR:\n" + traceback.format_exc())
         return res
 
     Zone.on_loading_screen_animation_finished = _simpulse_zone_ready
+    _boot_log("IN_TS4 hooks registered cleanly")

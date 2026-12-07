@@ -2,6 +2,7 @@
 (function () {
   const I = window.SimPulseIcons;
   const B = window.SimPulseBridge;
+  const Ru = window.SimPulseRu || { simLeftLot: (s) => 'Собеседник ушёл с участка.', simDepartedTalk: (s) => 'Собеседник ушёл — разговор на участке завершён.', callGreeting: () => 'Алло! Привет, здорово, что удалось дозвониться. Как ты?' };
   const S = window.SimPulseSounds || { setEnabled(){}, tap(){}, unlock(){}, msgSend(){}, msgRecv(){}, shutter(){}, startRingtone(){}, stopRingtone(){} };
   const PhoneApps = window.SimPulsePhoneApps;
   const WorldUI = window.SimPulseWorldUI;
@@ -61,6 +62,7 @@
       chatDrafts: {},
       chatErrors: {},
       chatTyping: {},
+      chatPending: {},
       contactSearch: '',
       groupCreateMode: false,
       groupSelected: [],
@@ -703,28 +705,27 @@
       if (this.ui.simMenuTarget) {
         const cur = contacts.find(c => c.id === this.ui.simMenuTarget.id);
         if (cur && !cur.onLot) {
-          const leftName = cur.name || this.ui.simMenuTarget.name;
           this.closeSimMenu(false);
-          this.showToast('Разговор завершён', `${leftName} ушёл(ла) с участка.`);
+          this.showToast('Разговор завершён', Ru.simLeftLot(cur));
         }
       }
 
       // While Sim is approaching, never interfere with pending approach; clean up stale NPC bubbles after conversation ends
       if (this.ui.bubbles.length && !this.ui.pendingApproach) {
-        let departedName = null;
+        let departedSim = null;
         const toRemove = [];
         for (const b of this.ui.bubbles) {
           if (b.isSelf) continue;
           const cur = contacts.find(c => c.id === b.simId);
           if (cur && (!cur.onLot || (!cur.inChatGroup && typeof cur.distance === 'number' && cur.distance > 16))) {
-            departedName = cur.name || b.simName;
+            departedSim = cur;
             toRemove.push(b.id);
           }
         }
         if (toRemove.length) {
           for (const id of toRemove) this.removeBubbleById(id);
-          if (departedName) {
-            this.showToast('Разговор завершён', `${departedName} ушёл(ла) — разговор на участке завершён.`);
+          if (departedSim) {
+            this.showToast('Разговор завершён', Ru.simDepartedTalk(departedSim));
           }
         }
       }
@@ -761,6 +762,16 @@
         const incomingThreads = data.threads || {};
         for (const tid of Object.keys(this.ui.chatTyping || {})) {
           if (this.ui.chatTyping[tid] && this.state.threads[tid]) {
+            incomingThreads[tid] = this.state.threads[tid];
+          }
+        }
+        // Preserve newly opened local threads (before first message is saved on server) and threads with pending/failed messages
+        const curRoute = this.currentPhoneRoute();
+        if (curRoute && curRoute.threadId && !incomingThreads[curRoute.threadId] && this.state.threads[curRoute.threadId]) {
+          incomingThreads[curRoute.threadId] = this.state.threads[curRoute.threadId];
+        }
+        for (const tid of Object.keys(this.ui.chatPending || {})) {
+          if ((this.ui.chatPending[tid] || []).length && !incomingThreads[tid] && this.state.threads[tid]) {
             incomingThreads[tid] = this.state.threads[tid];
           }
         }
@@ -887,6 +898,9 @@
     async updateSetting(patch) {
       Object.assign(this.state.settings, patch);
       this.applySettingsToDOM();
+      if (patch && patch.useNativeSimMenu === true && this.ui.simMenuTarget) {
+        this.closeSimMenu(false);
+      }
       if (this.ui.settingsOpen) this.renderSettingsPanel();
       if (this.ui.phoneOpen) this.renderPhone();
       if (this.ui.bubbles.length) this.renderBubbles();
@@ -1116,41 +1130,81 @@
       }
     },
 
+    updateChatMessagesInPlace(threadId) {
+      const route = this.currentPhoneRoute();
+      if (!this.ui.phoneOpen || route.screen !== 'thread' || route.threadId !== threadId) return false;
+      const box = document.getElementById('chat-scroll-box');
+      if (!box) return false;
+      const wasAtBottom = (box.scrollHeight - box.scrollTop - box.clientHeight < 48);
+      const prevTop = box.scrollTop;
+      box.innerHTML = PhoneApps.renderChatMessagesHtml(this, threadId);
+      if (wasAtBottom) box.scrollTop = box.scrollHeight;
+      else box.scrollTop = prevTop;
+      B.syncHitRects();
+      return true;
+    },
+
     async sendChat(threadId, opts) {
       const o = opts || {};
-      const th = this.state.threads[threadId];
+      let th = this.state.threads[threadId];
+      if (!th && threadId && threadId.startsWith('dm_')) {
+        const sid = threadId.slice(3);
+        const sim = (this.state.game.contacts || []).find(c => String(c.id) === String(sid));
+        if (sim) {
+          th = { id: threadId, title: sim.name, isGroup: false, participants: [sim], unread: 0, messages: [] };
+          this.state.threads[threadId] = th;
+        }
+      }
       if (!th) return;
       const inp = document.getElementById('chat-input');
-      const text = (o.text !== undefined ? o.text : (inp ? inp.value : this.ui.chatDrafts[threadId] || '')).trim();
-      if (!text && !o.inviteCard && !o.attachment) return;
+      const isRetryMsg = !!o.retryMsgId;
+      const pendingList = this.ui.chatPending[threadId] || (this.ui.chatPending[threadId] = []);
+
+      let pendingItem = null;
+      let finalMsgText = '';
+      let inviteCard = o.inviteCard || null;
+      let attachment = o.attachment || null;
+
+      if (isRetryMsg) {
+        pendingItem = pendingList.find(m => m.id === o.retryMsgId);
+        if (!pendingItem) return;
+        finalMsgText = pendingItem.text;
+        inviteCard = pendingItem.inviteCard || null;
+        attachment = pendingItem.attachment || null;
+        pendingItem.status = 'pending';
+        pendingItem.errorText = '';
+      } else {
+        const text = (o.text !== undefined ? o.text : (inp ? inp.value : this.ui.chatDrafts[threadId] || '')).trim();
+        if (!text && !inviteCard && !attachment) return;
+        finalMsgText = text || (inviteCard ? 'Приглашаю тебя на участок!' : 'Отправлено фото');
+        // Clear input immediately so user can start writing the NEXT draft while AI responds!
+        this.ui.chatDrafts[threadId] = '';
+        if (inp) { inp.value = ''; inp.style.height = 'auto'; }
+        pendingItem = {
+          id: 'tmp-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+          senderId: 'active',
+          senderName: (this.state.game.activeSim && this.state.game.activeSim.name) || 'Вы',
+          text: finalMsgText,
+          timeLabel: (this.state.game.clock && this.state.game.clock.timeStr) || '',
+          ts: Math.floor(Date.now() / 1000),
+          status: 'pending',
+          errorText: '',
+          inviteCard,
+          attachment,
+        };
+        pendingList.push(pendingItem);
+      }
 
       // Immediately resume game speed on send (even while AI is still generating reply!)
       this.endInputPause();
-
-      // Optimistic UI: clear input immediately & append user's bubble right away while AI thinks!
-      const finalMsgText = text || (o.inviteCard ? 'Приглашаю тебя на участок!' : 'Отправлено фото');
-      this.ui.chatDrafts[threadId] = '';
-      if (inp) { inp.value = ''; inp.style.height = 'auto'; }
       this.ui.chatErrors[threadId] = '';
       this.ui.chatTyping[threadId] = true;
 
-      const tempId = 'tmp-' + Date.now();
-      th.messages = th.messages || [];
-      th.messages.push({
-        id: tempId,
-        senderId: 'active',
-        senderName: this.state.game.activeSim.name || 'Вы',
-        text: finalMsgText,
-        timeLabel: (this.state.game.clock && this.state.game.clock.timeStr) || '',
-        ts: Math.floor(Date.now() / 1000),
-        status: 'sent',
-        inviteCard: o.inviteCard || null,
-        attachment: o.attachment || null,
-      });
-
       S.msgSend();
-      this.showIsland('✦ AI думает…', { eq: true, sticky: true });
-      this.renderPhone();
+      this.showIsland('✦ Ожидание ответа…', { eq: true, sticky: true });
+      if (!this.updateChatMessagesInPlace(threadId)) {
+        this.renderPhone();
+      }
 
       try {
         const res = await B.apiPost('/api/chat/send', {
@@ -1159,34 +1213,44 @@
           title: th.title,
           isGroup: th.isGroup,
           text: finalMsgText,
-          inviteCard: o.inviteCard || null,
-          attachment: o.attachment || null,
+          inviteCard,
+          attachment,
           simulateError: !!o.simulateError,
         });
-        this.ui.chatTyping[threadId] = false;
-        this.hideIsland();
-        if (!res.ok) {
-          // Restore input only on failure
-          th.messages = th.messages.filter(m => m.id !== tempId);
-          this.ui.chatDrafts[threadId] = text;
-          this.ui.chatErrors[threadId] = res.error || 'Ошибка отправки';
-          this.renderPhone();
+        const stillPending = (this.ui.chatPending[threadId] || []).filter(m => m.id !== pendingItem.id && m.status === 'pending').length;
+        this.ui.chatTyping[threadId] = stillPending > 0;
+        if (stillPending === 0) this.hideIsland();
+
+        if (!res || !res.ok) {
+          // Keep the failed message in the thread with its own inline "Повторить" button,
+          // and NEVER overwrite whatever next draft the user typed in #chat-input!
+          pendingItem.status = 'failed';
+          pendingItem.errorText = (res && res.error) || 'Ошибка отправки реплики.';
+          if (!this.updateChatMessagesInPlace(threadId)) {
+            this.renderPhone();
+          }
           return;
         }
         S.msgRecv();
+        this.ui.chatPending[threadId] = (this.ui.chatPending[threadId] || []).filter(m => m.id !== pendingItem.id);
         this.state.threads[threadId] = res.thread;
         if (res.replies && res.replies[0] && res.replies[0].newFact) {
           this.showToast('🧠 Запомнил факт', res.replies[0].newFact);
         }
-        await this.refreshState();
-        this.renderPhone();
+        // Update ONLY #chat-scroll-box in-place so the user's next draft & cursor in #chat-input are never interrupted!
+        if (!this.updateChatMessagesInPlace(threadId)) {
+          this.renderPhone();
+        }
+        this.refreshState();
       } catch (e) {
-        this.ui.chatTyping[threadId] = false;
-        this.hideIsland();
-        th.messages = th.messages.filter(m => m.id !== tempId);
-        this.ui.chatDrafts[threadId] = text;
-        this.ui.chatErrors[threadId] = 'Нет связи с локальным мостом.';
-        this.renderPhone();
+        pendingItem.status = 'failed';
+        pendingItem.errorText = 'Нет связи с локальным мостом.';
+        const stillPending = (this.ui.chatPending[threadId] || []).filter(m => m.status === 'pending').length;
+        this.ui.chatTyping[threadId] = stillPending > 0;
+        if (stillPending === 0) this.hideIsland();
+        if (!this.updateChatMessagesInPlace(threadId)) {
+          this.renderPhone();
+        }
       }
     },
 
@@ -1212,7 +1276,7 @@
       ac.sec = 0;
       ac.timerStr = '00:00';
       const caller = ac.caller;
-      const greeting = ac.greeting || 'Алло! Привет, так рад(а), что ты взял(а) трубку. Как ты?';
+      const greeting = ac.greeting || Ru.callGreeting(caller, this.state.game && this.state.game.activeSim);
       if (!ac.lines || !ac.lines.length) {
         ac.lines = [{ who: caller ? caller.name : 'Сим', text: greeting }];
       }
@@ -1349,6 +1413,9 @@
         break;
       case 'chat-retry':
         app.sendChat(btn.getAttribute('data-thread'));
+        break;
+      case 'chat-retry-msg':
+        app.sendChat(btn.getAttribute('data-thread'), { retryMsgId: btn.getAttribute('data-msg-id') });
         break;
       case 'chat-sim-error':
         app.sendChat(btn.getAttribute('data-thread'), { simulateError: true });

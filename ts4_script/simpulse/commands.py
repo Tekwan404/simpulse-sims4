@@ -25,11 +25,15 @@ def register_commands(runtime):
 
     @sims4.commands.Command("simpulse.call", command_type=sims4.commands.CommandType.Live)
     def _cmd_call(_connection=None):
+        import time
+        from simpulse import ru_grammar
         output = sims4.commands.CheatOutput(_connection)
         snap = runtime.bridge.get_snapshot()
         contacts = snap.get("contacts", [])
-        caller = contacts[0] if contacts else {"id": "demo_elena", "name": "Елена Соколова", "accent": "#ec6b8a"}
-        runtime.store.push_event("incoming_call", {"caller": caller})
+        caller = contacts[0] if contacts else {"id": "demo_elena", "name": "Елена Соколова", "firstName": "Елена", "gender": "female", "accent": "#ec6b8a"}
+        ev_id = "cmd_call_{}".format(int(time.time() * 10))
+        runtime.store.push_event("incoming_call", {"caller": caller, "eventId": ev_id})
+        runtime.bridge.show_native_notification(ev_id, ru_grammar.sim_called(caller), "Входящий звонок SimPulse.", sim_id=caller.get("id"))
         output("SimPulse demo incoming call triggered: {}".format(caller.get("name")))
 
     @sims4.commands.Command("simpulse.menu", command_type=sims4.commands.CommandType.Live)

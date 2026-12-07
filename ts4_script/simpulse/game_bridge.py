@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
+import json
 import math
+import os
 import threading
 import time
+
+from simpulse import ru_grammar
 
 try:
     import services
@@ -52,6 +56,9 @@ class GameBridge(object):
         self._camera_target = None
         self._viewport_aspect = 16.0 / 9.0
         self._anchors_cache = None
+        self._notified_events = {}
+        self._notification_log = []
+        self._diag_log = []
         self._cached_snapshot = self._demo_snapshot()
 
     def _demo_snapshot(self):
@@ -76,6 +83,7 @@ class GameBridge(object):
                 "id": "demo_active",
                 "name": "София Морозова",
                 "firstName": "София",
+                "gender": "female",
                 "mood": "Вдохновение",
                 "moodKey": "Mood_Inspired",
                 "funds": 21450,
@@ -91,6 +99,7 @@ class GameBridge(object):
                     "id": "demo_elena",
                     "name": "Елена Соколова",
                     "firstName": "Елена",
+                    "gender": "female",
                     "mood": "Счастье",
                     "onLot": True,
                     "distance": 2.2,
@@ -108,6 +117,7 @@ class GameBridge(object):
                     "id": "demo_mark",
                     "name": "Марк Громов",
                     "firstName": "Марк",
+                    "gender": "male",
                     "mood": "Уверенность",
                     "onLot": True,
                     "distance": 3.4,
@@ -125,6 +135,7 @@ class GameBridge(object):
                     "id": "demo_alisa",
                     "name": "Алиса Ветрова",
                     "firstName": "Алиса",
+                    "gender": "female",
                     "mood": "Игривость",
                     "onLot": False,
                     "friendship": 51,
@@ -140,6 +151,7 @@ class GameBridge(object):
                     "id": "demo_timur",
                     "name": "Тимур Волков",
                     "firstName": "Тимур",
+                    "gender": "male",
                     "mood": "Внимательность",
                     "onLot": False,
                     "friendship": 38,
@@ -689,11 +701,12 @@ class GameBridge(object):
                     except Exception:
                         in_chat_group = False
 
+                c_gender = "female" if getattr(si, "is_female", False) else "male"
                 contacts.append({
                     "id": sid,
                     "name": full_name,
                     "firstName": si.first_name or full_name.split(" ")[0],
-                    "gender": "female" if getattr(si, "is_female", False) else "male",
+                    "gender": c_gender,
                     "age": self._get_age_ru(si),
                     "career": self._get_career_name(si),
                     "activity": self._get_activity(inst),
@@ -706,7 +719,7 @@ class GameBridge(object):
                     "romance": romance,
                     "relBits": rel_bits,
                     "traits": self._get_traits(si),
-                    "bio": custom_bios.get(sid, "Житель мира The Sims 4. Открыт(а) к общению и новым историям."),
+                    "bio": custom_bios.get(sid, ru_grammar.sim_bio_default(c_gender)),
                     "accent": self._sim_accent(sid),
                     "screenX": sx,
                     "screenY": sy,
@@ -1012,8 +1025,149 @@ class GameBridge(object):
 
         return False
 
-    def begin_approach(self, sim_id, target_name=""):
+    def log_diagnostic(self, stage, action_type, reason_code="", game_reason="unknown", user_message="", extra=None):
+        """Appends a structured diagnostic record to memory and SimPulseData/diagnostics.log."""
+        entry = {
+            "ts": round(time.time(), 3),
+            "timeStr": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "stage": str(stage or "unknown"),
+            "actionType": str(action_type or "unknown"),
+            "reasonCode": str(reason_code or ""),
+            "gameReason": str(game_reason) if game_reason else "unknown",
+            "userMessage": str(user_message or ""),
+        }
+        if isinstance(extra, dict) and extra:
+            entry["extra"] = extra
+        with self._lock:
+            self._diag_log.append(entry)
+            if len(self._diag_log) > 60:
+                self._diag_log = self._diag_log[-60:]
+            try:
+                log_path = os.path.join(self.store.data_dir, "diagnostics.log")
+                if os.path.isfile(log_path) and os.path.getsize(log_path) > 512 * 1024:
+                    with open(log_path, "rb") as rf:
+                        tail = rf.read()[-200 * 1024:]
+                    with open(log_path, "wb") as wf:
+                        wf.write(tail)
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+        return entry
+
+    def get_diagnostics(self):
+        with self._lock:
+            return {
+                "diagnostics": list(self._diag_log),
+                "notifications": list(self._notification_log),
+            }
+
+    def show_native_notification(self, event_id, title, body, sim_id=None, urgency="default"):
+        """Shows a passive top-right notification in the native TS4 Notification Wall with strict event deduplication."""
+        eid = str(event_id or "").strip()
+        now = time.time()
+        with self._lock:
+            # Prune expired dedup keys (> 180s)
+            if len(self._notified_events) > 250:
+                cutoff = now - 180.0
+                self._notified_events = {k: v for k, v in self._notified_events.items() if v >= cutoff}
+            if eid and eid in self._notified_events:
+                return {"ok": True, "deduped": True, "eventId": eid}
+            if eid:
+                self._notified_events[eid] = now
+            rec = {
+                "eventId": eid,
+                "title": str(title or "SimPulse"),
+                "body": str(body or ""),
+                "simId": str(sim_id) if sim_id is not None else None,
+                "ts": round(now, 3),
+                "inGame": bool(IN_TS4),
+            }
+            self._notification_log.append(rec)
+            if len(self._notification_log) > 50:
+                self._notification_log = self._notification_log[-50:]
+
+        if not IN_TS4:
+            return {"ok": True, "deduped": False, "shown": True, "demo": True}
+        try:
+            from sims4.localization import LocalizationHelperTuning
+            from ui.ui_dialog_notification import UiDialogNotification
+            from distributor.shared_messages import IconInfoData
+
+            client = services.client_manager().get_first_client()
+            if client is None or client.active_sim_info is None:
+                return {"ok": False, "deduped": False}
+            active_info = client.active_sim_info
+            icon_sim = active_info
+            if sim_id is not None and str(sim_id).isdigit():
+                try:
+                    other_info = services.sim_info_manager().get(int(sim_id))
+                    if other_info is not None:
+                        icon_sim = other_info
+                except Exception:
+                    pass
+
+            urg = UiDialogNotification.UiDialogNotificationUrgency.DEFAULT
+            if str(urgency).lower() == "urgent":
+                urg = getattr(UiDialogNotification.UiDialogNotificationUrgency, "URGENT", urg)
+
+            title_str = str(title or "SimPulse")
+            body_str = str(body or "")
+            notif = UiDialogNotification.TunableFactory().default(
+                active_info,
+                title=lambda *_, **__: LocalizationHelperTuning.get_raw_text(title_str),
+                text=lambda *_, **__: LocalizationHelperTuning.get_raw_text(body_str),
+                urgency=urg,
+                information_level=UiDialogNotification.UiDialogNotificationLevel.SIM,
+                visual_type=UiDialogNotification.UiDialogNotificationVisualType.INFORMATION,
+            )
+            notif.show_dialog(icon_override=IconInfoData(obj_instance=icon_sim))
+            return {"ok": True, "deduped": False, "shown": True}
+        except Exception as exc:
+            self.log_diagnostic("notification", "UiDialogNotification", "show_error", str(exc), str(title or ""))
+            return {"ok": False, "deduped": False, "error": str(exc)}
+
+    def _find_contact_dict(self, sim_id):
+        sid = str(sim_id or "")
+        with self._lock:
+            for c in (self._cached_snapshot.get("contacts") or []):
+                if str(c.get("id", "")) == sid:
+                    return c
+        return None
+
+    def _classify_approach_enqueue_failure(self, res, target_sim_dict):
+        raw_reason = ""
+        try:
+            tr = getattr(res, "test_result", None)
+            if tr is not None:
+                raw_reason = str(getattr(tr, "reason", "") or tr)
+            if not raw_reason:
+                er = getattr(res, "execute_result", None)
+                if er is not None:
+                    raw_reason = str(er)
+            if not raw_reason:
+                raw_reason = str(res)
+        except Exception:
+            raw_reason = ""
+        low = raw_reason.lower()
+        if any(k in low for k in ("route", "path", "reach", "lock", "blocked", "door", "portal")):
+            return "route_blocked", "Не удалось подойти к симу: сим не может добраться до собеседника.", raw_reason or "unknown"
+        if any(k in low for k in ("deleted", "destroyed", "not on lot", "off_lot", "missing")):
+            return "target_left_lot", "Не удалось подойти к симу: {}".format(ru_grammar.sim_left_lot(target_sim_dict)), raw_reason or "unknown"
+        if any(k in low for k in ("sleep", "bathe", "busy", "posture", "incompat", "test", "age", "pool", "disallow")):
+            return "target_busy", "Не удалось подойти к симу: собеседник сейчас занят или недоступен для разговора.", raw_reason or "unknown"
+        return "enqueue_rejected", "Не удалось подойти к симу: причина неизвестна (игра отклонила действие).", raw_reason or "unknown"
+
+    def begin_approach(self, sim_id, target_name="", target_gender=None):
         """Queues sim_Chat on active_sim and starts tracking until TS4 confirms the conversation started or failed."""
+        contact = self._find_contact_dict(sim_id)
+        target_meta = {
+            "id": str(sim_id or ""),
+            "name": target_name or (contact.get("name") if contact else "Собеседник"),
+            "firstName": (contact.get("firstName") if contact else "") or (target_name.split(" ")[0] if target_name else "Собеседник"),
+            "gender": target_gender or (contact.get("gender") if contact else None),
+        }
+
         if not IN_TS4:
             self._pending_approach = None
             return {"ok": True, "approachId": "demo_now", "status": "started", "distance": 2.0}
@@ -1025,18 +1179,30 @@ class GameBridge(object):
             client = services.client_manager().get_first_client()
             if client is None or client.active_sim is None:
                 self._pending_approach = None
-                return {"ok": False, "status": "failed", "reasonCode": "active_missing", "reasonText": "Активный персонаж недоступен."}
+                msg = "Не удалось подойти к симу: активный сим сейчас недоступен."
+                self.log_diagnostic("precheck", "sim_Chat", "active_missing", "active_sim is None", msg, {"simId": str(sim_id)})
+                return {"ok": False, "status": "failed", "reasonCode": "active_missing", "reasonText": msg}
 
             active_sim = client.active_sim
             target_inst = self._find_sim_instance(sim_id)
-            tname = target_name or (getattr(target_inst, "first_name", "Персонаж") if target_inst is not None else "Персонаж")
+            if target_inst is not None and not target_meta.get("gender"):
+                tsi = getattr(target_inst, "sim_info", None)
+                if tsi is not None:
+                    target_meta["gender"] = "female" if getattr(tsi, "is_female", False) else "male"
+                    if not target_name:
+                        target_meta["name"] = "{} {}".format(getattr(tsi, "first_name", ""), getattr(tsi, "last_name", "")).strip() or target_meta["name"]
+                        target_meta["firstName"] = getattr(tsi, "first_name", "") or target_meta["firstName"]
+
             if target_inst is None:
                 self._pending_approach = None
+                msg = "Не удалось подойти к симу: {}".format(ru_grammar.sim_left_lot(target_meta))
+                self.log_diagnostic("precheck", "sim_Chat", "target_left_lot", "target sim instance not on lot", msg, {"simId": str(sim_id), "targetName": target_meta["name"]})
+                self.show_native_notification("approach_fail_pre_{}_{}".format(sim_id, int(time.time() // 2)), "Не удалось подойти к симу", "{} Реплика сохранена в черновике.".format(ru_grammar.sim_left_lot(target_meta)), sim_id=sim_id)
                 return {
                     "ok": False,
                     "status": "failed",
                     "reasonCode": "target_left_lot",
-                    "reasonText": "{} уже ушёл(ла) с участка.".format(tname),
+                    "reasonText": msg,
                 }
 
             try:
@@ -1062,7 +1228,10 @@ class GameBridge(object):
                     chat_aff = affordance_mgr.get(sims4.resources.get_resource_key(13998, sims4.resources.Types.INTERACTION))
                 if chat_aff is None:
                     self._pending_approach = None
-                    return {"ok": False, "status": "failed", "reasonCode": "push_failed", "reasonText": "Не найдено взаимодействие разговора."}
+                    msg = "Не удалось подойти к симу: действие разговора не найдено в игре."
+                    self.log_diagnostic("precheck", "sim_Chat", "affordance_missing", "sim_Chat 13998 missing", msg, {"simId": str(sim_id)})
+                    self.show_native_notification("approach_fail_aff_{}".format(int(time.time() // 2)), "Не удалось подойти к симу", "Действие разговора не найдено в игре. Реплика сохранена в черновике.", sim_id=sim_id)
+                    return {"ok": False, "status": "failed", "reasonCode": "affordance_missing", "reasonText": msg}
 
                 ctx = InteractionContext(
                     active_sim,
@@ -1080,12 +1249,16 @@ class GameBridge(object):
 
                 if not bool(res) and si is None:
                     self._pending_approach = None
-                    self._last_action_debug = {"action": "approach", "status": "push_failed", "res": str(res)}
+                    rcode, rmsg, raw_reason = self._classify_approach_enqueue_failure(res, target_meta)
+                    self._last_action_debug = {"action": "approach", "status": "push_failed", "reasonCode": rcode, "gameReason": raw_reason}
+                    self.log_diagnostic("enqueue", "sim_Chat", rcode, raw_reason, rmsg, {"simId": str(sim_id), "targetName": target_meta["name"], "distance": dist})
+                    self.show_native_notification("approach_fail_enq_{}_{}".format(sim_id, int(time.time() // 2)), "Не удалось подойти к симу", "{} Реплика сохранена в черновике.".format(rmsg.replace("Не удалось подойти к симу: ", "")), sim_id=sim_id)
                     return {
                         "ok": False,
                         "status": "failed",
-                        "reasonCode": "push_failed",
-                        "reasonText": "Не удалось поставить разговор с {} в очередь.".format(tname),
+                        "reasonCode": rcode,
+                        "gameReason": raw_reason,
+                        "reasonText": rmsg,
                     }
 
             self._approach_seq += 1
@@ -1094,20 +1267,25 @@ class GameBridge(object):
                 self._pending_approach = {
                     "id": approach_id,
                     "simId": str(sim_id),
-                    "targetName": tname,
+                    "targetName": target_meta["name"],
+                    "targetGender": target_meta.get("gender"),
                     "si": si,
                     "createdAt": time.time(),
                     "status": "approaching",
                     "distance": dist,
                     "reasonCode": None,
                     "reasonText": None,
+                    "gameReason": None,
                 }
             self._last_action_debug = {"action": "approach", "status": "approaching", "id": approach_id, "distance": dist}
             return {"ok": True, "approachId": approach_id, "status": "approaching", "distance": dist}
         except Exception as exc:
             self._pending_approach = None
+            msg = "Не удалось подойти к симу: причина неизвестна."
             self._last_action_debug = {"action": "approach", "error": str(exc)}
-            return {"ok": False, "status": "failed", "reasonCode": "error", "reasonText": "Не удалось начать подход к собеседнику."}
+            self.log_diagnostic("enqueue", "sim_Chat", "exception", str(exc), msg, {"simId": str(sim_id)})
+            self.show_native_notification("approach_fail_exc_{}_{}".format(sim_id, int(time.time() // 2)), "Не удалось подойти к симу", "Причина неизвестна. Реплика сохранена в черновике.", sim_id=sim_id)
+            return {"ok": False, "status": "failed", "reasonCode": "error", "gameReason": str(exc), "reasonText": msg}
 
     def poll_pending_approach(self):
         """Main-thread observer for pending approach: confirms conversation start or exact TS4 failure/cancellation reason."""
@@ -1117,25 +1295,30 @@ class GameBridge(object):
             ap = self._pending_approach
             if ap is None or ap["status"] in ("started", "failed"):
                 return
+        target_meta = {"id": ap["simId"], "name": ap["targetName"], "gender": ap.get("targetGender")}
+
+        def _fail(reason_code, short_reason, game_reason):
+            full_msg = "Не удалось подойти к симу: {}".format(short_reason)
+            with self._lock:
+                if self._pending_approach is ap:
+                    ap["status"] = "failed"
+                    ap["reasonCode"] = reason_code
+                    ap["reasonText"] = full_msg
+                    ap["gameReason"] = game_reason or "unknown"
+            self._last_action_debug = {"action": "approach", "status": "failed", "reason": reason_code, "gameReason": game_reason or "unknown"}
+            self.log_diagnostic("approach", "sim_Chat", reason_code, game_reason or "unknown", full_msg, {"approachId": ap["id"], "simId": ap["simId"], "targetName": ap["targetName"], "distance": ap.get("distance")})
+            self.show_native_notification("approach_fail_{}".format(ap["id"]), "Не удалось подойти к симу", "{} Реплика сохранена в черновике.".format(short_reason), sim_id=ap["simId"])
+
         try:
             client = services.client_manager().get_first_client()
             active_sim = client.active_sim if client is not None else None
             if active_sim is None:
-                with self._lock:
-                    if self._pending_approach is ap:
-                        ap["status"] = "failed"
-                        ap["reasonCode"] = "active_missing"
-                        ap["reasonText"] = "Активный персонаж недоступен."
+                _fail("active_missing", "активный сим сейчас недоступен.", "active_sim is None")
                 return
 
             target_inst = self._find_sim_instance(ap["simId"])
             if target_inst is None:
-                with self._lock:
-                    if self._pending_approach is ap:
-                        ap["status"] = "failed"
-                        ap["reasonCode"] = "target_left_lot"
-                        ap["reasonText"] = "{} ушёл(ла) с участка.".format(ap["targetName"])
-                self._last_action_debug = {"action": "approach", "status": "failed", "reason": "target_left_lot"}
+                _fail("target_left_lot", ru_grammar.sim_left_lot(target_meta), "target_inst is None (left lot)")
                 return
 
             try:
@@ -1171,6 +1354,7 @@ class GameBridge(object):
                 live_list = []
 
             fin_type = str(getattr(si, "finishing_type", "")).upper() if si is not None else ""
+            prog = str(getattr(si, "pipeline_progress", "")).upper() if si is not None else ""
             user_canceled = (
                 bool(getattr(si, "has_been_user_canceled", False))
                 or bool(getattr(si, "user_canceled", False))
@@ -1182,28 +1366,19 @@ class GameBridge(object):
             ) if si is not None else False
             target_deleted = ("TARGET_DELETED" in fin_type)
             is_finishing = bool(getattr(si, "is_finishing", False)) if si is not None else False
-            is_exited = ("EXITED" in str(getattr(si, "pipeline_progress", "")).upper()) if si is not None else False
+            is_exited = ("EXITED" in prog)
             in_live = (si in live_list) if si is not None else False
 
             if user_canceled:
-                ap["status"] = "failed"
-                ap["reasonCode"] = "user_cancel"
-                ap["reasonText"] = "Действие «Поговорить» отменено."
-                self._last_action_debug = {"action": "approach", "status": "failed", "reason": "user_cancel"}
+                _fail("user_cancel", "действие отменено.", fin_type or "USER_CANCEL")
                 return
 
             if trans_failed:
-                ap["status"] = "failed"
-                ap["reasonCode"] = "route_blocked"
-                ap["reasonText"] = "Путь к {} заблокирован — сим не смог подойти.".format(ap["targetName"])
-                self._last_action_debug = {"action": "approach", "status": "failed", "reason": "route_blocked"}
+                _fail("route_blocked", "сим не может добраться до собеседника.", fin_type or "TRANSITION_FAILURE")
                 return
 
             if target_deleted:
-                ap["status"] = "failed"
-                ap["reasonCode"] = "target_left_lot"
-                ap["reasonText"] = "{} ушёл(ла) с участка.".format(ap["targetName"])
-                self._last_action_debug = {"action": "approach", "status": "failed", "reason": "target_deleted"}
+                _fail("target_left_lot", ru_grammar.sim_left_lot(target_meta), fin_type or "TARGET_DELETED")
                 return
 
             if is_finishing or is_exited or not in_live:
@@ -1212,22 +1387,21 @@ class GameBridge(object):
                     ap["si"] = alt
                     return
                 if has_route_fail:
-                    ap["status"] = "failed"
-                    ap["reasonCode"] = "route_blocked"
-                    ap["reasonText"] = "Путь к {} заблокирован — сим не смог подойти.".format(ap["targetName"])
-                    self._last_action_debug = {"action": "approach", "status": "failed", "reason": "route_fail_si"}
+                    _fail("route_blocked", "сим не может добраться до собеседника.", "route_fail_si (" + (fin_type or prog or "no_fin_type") + ")")
                     return
                 if time.time() - ap["createdAt"] >= 0.8:
-                    ap["status"] = "failed"
+                    raw_g = fin_type or prog or "unknown"
                     if "FAILED_TESTS" in fin_type:
-                        ap["reasonCode"] = "failed_tests"
-                        ap["reasonText"] = "{} сейчас недоступен(на) для разговора.".format(ap["targetName"])
+                        _fail("failed_tests", ru_grammar.sim_unavailable(target_meta), raw_g)
+                    elif "DISPLACED" in fin_type or "INCOMPAT" in fin_type or "POSTURE" in fin_type:
+                        _fail("displaced", "действие прервано другим взаимодействием.", raw_g)
+                    elif "CANCEL" in fin_type:
+                        _fail("user_cancel", "действие отменено.", raw_g)
                     else:
-                        ap["reasonCode"] = "cancelled"
-                        ap["reasonText"] = "Действие «Поговорить» отменено или прервано."
-                    self._last_action_debug = {"action": "approach", "status": "failed", "reason": ap["reasonCode"], "finType": fin_type}
+                        _fail("unknown", "причина неизвестна.", raw_g)
         except Exception as exc:
             self._last_action_debug = {"action": "approach_poll_err", "error": str(exc)}
+            self.log_diagnostic("approach", "sim_Chat", "poll_exception", str(exc), "Ошибка отслеживания подхода")
 
     def get_approach_state(self):
         with self._lock:
@@ -1612,17 +1786,23 @@ class GameBridge(object):
                     pc["reasonCode"] = "user_cancel"
                     pc["reasonText"] = "Звонок отменён в очереди действий."
                     self._last_action_debug = {"action": "phone_call", "status": "failed", "reason": "user_cancel"}
+                    self.log_diagnostic("call_poll", "phone_call", "user_cancel", fin_type or "USER_CANCEL", pc["reasonText"], {"callId": pc["id"]})
+                    self.show_native_notification("call_fail_{}".format(pc["id"]), "Звонок не начался", pc["reasonText"], sim_id=(pc.get("caller") or {}).get("id"))
                     return
                 if trans_failed:
                     pc["status"] = "failed"
                     pc["reasonCode"] = "transition_failed"
                     pc["reasonText"] = "Сим не смог начать звонок."
                     self._last_action_debug = {"action": "phone_call", "status": "failed", "reason": "transition_failed"}
+                    self.log_diagnostic("call_poll", "phone_call", "transition_failed", fin_type or "TRANSITION_FAILURE", pc["reasonText"], {"callId": pc["id"]})
+                    self.show_native_notification("call_fail_{}".format(pc["id"]), "Звонок не начался", pc["reasonText"], sim_id=(pc.get("caller") or {}).get("id"))
                     return
                 if si is not None and is_running and not is_finishing and not is_exited:
                     pc["status"] = "active"
                     pc["startedAt"] = time.time()
                     self._last_action_debug = {"action": "phone_call", "status": "active", "id": pc["id"]}
+                    caller = pc.get("caller") or {}
+                    self.show_native_notification("call_active_{}".format(pc["id"]), "Звонок начался", "Идёт разговор: {}".format(ru_grammar.sim_full_name(caller)), sim_id=caller.get("id"))
                     return
                 if si is None or is_finishing or is_exited or not in_live:
                     alt = self._find_active_phone_si(active_sim)
@@ -1634,12 +1814,15 @@ class GameBridge(object):
                         pc["reasonCode"] = "not_started"
                         pc["reasonText"] = "Звонок не начался или был прерван игрой."
                         self._last_action_debug = {"action": "phone_call", "status": "failed", "reason": "not_started", "finType": fin_type}
+                        self.log_diagnostic("call_poll", "phone_call", "not_started", fin_type or "unknown", pc["reasonText"], {"callId": pc["id"]})
+                        self.show_native_notification("call_fail_{}".format(pc["id"]), "Звонок не начался", pc["reasonText"], sim_id=(pc.get("caller") or {}).get("id"))
             elif pc["status"] == "active":
                 if user_canceled:
                     pc["status"] = "ended"
                     pc["reasonCode"] = "user_cancel"
                     pc["reasonText"] = "Звонок отменён в игре."
                     self._last_action_debug = {"action": "phone_call", "status": "ended", "reason": "user_cancel"}
+                    self.show_native_notification("call_end_{}".format(pc["id"]), "Звонок завершён", pc["reasonText"], sim_id=(pc.get("caller") or {}).get("id"))
                     return
                 if si is None or is_finishing or is_exited or not in_live:
                     alt = self._find_active_phone_si(active_sim)
@@ -1650,6 +1833,7 @@ class GameBridge(object):
                     pc["reasonCode"] = "ended_in_game"
                     pc["reasonText"] = "Действие звонка завершилось в игре."
                     self._last_action_debug = {"action": "phone_call", "status": "ended", "reason": "ended_in_game"}
+                    self.show_native_notification("call_end_{}".format(pc["id"]), "Звонок завершён", pc["reasonText"], sim_id=(pc.get("caller") or {}).get("id"))
         except Exception as exc:
             self._last_action_debug = {"action": "phone_call_poll_err", "error": str(exc)}
 
@@ -1848,6 +2032,20 @@ class GameBridge(object):
                                 "actor": getattr(actor, "first_name", ""),
                                 "ok": True,
                             }
+                            t_contact = self._find_contact_dict(sim_id) or {
+                                "id": str(sim_id),
+                                "name": getattr(target_inst, "first_name", "Сим"),
+                                "firstName": getattr(target_inst, "first_name", "Сим"),
+                                "gender": "female" if getattr(getattr(target_inst, "sim_info", None), "is_female", False) else "male",
+                            }
+                            act_line = ru_grammar.sim_action_done(t_contact, action_name)
+                            if act_line:
+                                self.show_native_notification(
+                                    "sim_act_{}_{}_{}".format(sim_id, action_name, int(time.time() // 3)),
+                                    "SimPulse · Действие",
+                                    act_line,
+                                    sim_id=sim_id,
+                                )
                             return {"ok": True, "executed": True, "action": action_name, "affordanceName": aff_name}
                     except Exception as exc:
                         last_err = str(exc)
@@ -1965,10 +2163,12 @@ class GameBridge(object):
                         dist = round(math.hypot(float(p.x - a.x), float(p.z - a.z)), 1)
                     except Exception:
                         dist = None
+                fb_gender = "female" if getattr(si, "is_female", False) else ("male" if hasattr(si, "is_female") else None)
                 found = {
                     "id": sid or "target_sim",
                     "name": name or "Персонаж",
                     "firstName": getattr(si, "first_name", "Сим"),
+                    "gender": fb_gender,
                     "mood": "Обычное",
                     "onLot": True,
                     "distance": dist,

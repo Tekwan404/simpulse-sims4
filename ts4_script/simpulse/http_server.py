@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from urllib.parse import urlparse
 
+from simpulse import ru_grammar
+
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
@@ -31,18 +33,21 @@ def _guess_mime(path):
 
 
 class SimPulseHTTPServer(object):
-    def __init__(self, store, bridge, ui_dir, host="127.0.0.1", port=41937, main_thread_runner=None, backend=None, portraits=None, autonomy=None):
+    def __init__(self, store, bridge, ui_dir, host="127.0.0.1", port=41937, main_thread_runner=None, main_thread_async=None, backend=None, portraits=None, autonomy=None):
         self.store = store
         self.bridge = bridge
         self.ui_dir = ui_dir
         self.host = host
         self.port = port
         self.main_thread_runner = main_thread_runner
+        self.main_thread_async = main_thread_async
         self.backend = backend
         self.portraits = portraits
         self.autonomy = autonomy
         self._server = None
         self._thread = None
+        self._backend_refreshing = False
+        self._backend_lock = threading.RLock()
         self._backend_cache = {
             "ts": 0,
             "health": {"connected": False, "aiReady": False, "url": "http://127.0.0.1:41938"},
@@ -54,44 +59,75 @@ class SimPulseHTTPServer(object):
             "promises": None,
         }
 
+    def _refresh_backend_cache_worker(self):
+        try:
+            b = self.backend.get("/api/bundle", timeout=1.5)
+            if b and b.get("ok"):
+                h = b.get("health") or {"connected": True, "aiReady": False, "url": self.backend.base_url}
+                with self._backend_lock:
+                    self._backend_cache = {
+                        "ts": time.time(),
+                        "health": h,
+                        "feed": b.get("posts"),
+                        "trends": b.get("trends"),
+                        "notifications": b.get("notifications"),
+                        "rooms": b.get("rooms"),
+                        "rumors": b.get("rumors"),
+                        "promises": b.get("promises"),
+                    }
+                return
+            h = self.backend.health()
+            feed = trends = notifications = rooms = rumors = promises = None
+            if h.get("connected"):
+                f_res = self.backend.get("/api/feed", timeout=1.2)
+                if f_res and f_res.get("ok"):
+                    feed = f_res.get("posts")
+                    trends = f_res.get("trends")
+                    notifications = f_res.get("notifications")
+                r_res = self.backend.get("/api/rooms", timeout=1.2)
+                if r_res and r_res.get("ok"):
+                    rooms = r_res.get("rooms")
+                rm_res = self.backend.get("/api/rumors", timeout=1.2)
+                if rm_res and rm_res.get("ok"):
+                    rumors = rm_res.get("rumors")
+                pr_res = self.backend.get("/api/promises", timeout=1.2)
+                if pr_res and pr_res.get("ok"):
+                    promises = pr_res.get("promises")
+            with self._backend_lock:
+                self._backend_cache = {
+                    "ts": time.time(), "health": h, "feed": feed, "trends": trends,
+                    "notifications": notifications, "rooms": rooms, "rumors": rumors, "promises": promises,
+                }
+        except Exception:
+            pass
+        finally:
+            with self._backend_lock:
+                self._backend_refreshing = False
+
     def _get_backend_snapshot(self):
+        """Non-blocking cache read: triggers single-request /api/bundle refresh in background so GET /api/state stays < 2ms."""
         if self.backend is None:
             return self._backend_cache
         now = time.time()
-        if now - self._backend_cache["ts"] < 2.5:
-            return self._backend_cache
-        h = self.backend.health()
-        feed = None
-        trends = None
-        notifications = None
-        rooms = None
-        rumors = None
-        promises = None
-        if h.get("connected"):
-            f_res = self.backend.get("/api/feed", timeout=1.5)
-            if f_res and f_res.get("ok"):
-                feed = f_res.get("posts")
-                trends = f_res.get("trends")
-                notifications = f_res.get("notifications")
-            r_res = self.backend.get("/api/rooms", timeout=1.5)
-            if r_res and r_res.get("ok"):
-                rooms = r_res.get("rooms")
-            rm_res = self.backend.get("/api/rumors", timeout=1.5)
-            if rm_res and rm_res.get("ok"):
-                rumors = rm_res.get("rumors")
-            pr_res = self.backend.get("/api/promises", timeout=1.5)
-            if pr_res and pr_res.get("ok"):
-                promises = pr_res.get("promises")
-        self._backend_cache = {
-            "ts": now, "health": h, "feed": feed, "trends": trends,
-            "notifications": notifications, "rooms": rooms, "rumors": rumors, "promises": promises,
-        }
-        return self._backend_cache
+        with self._backend_lock:
+            snap = dict(self._backend_cache)
+            stale = (now - snap["ts"] >= 2.5)
+            if stale and not self._backend_refreshing:
+                self._backend_refreshing = True
+                t = threading.Thread(target=self._refresh_backend_cache_worker, name="SimPulseBackendSync", daemon=True)
+                t.start()
+        return snap
 
     def _run_on_main(self, fn):
         if self.main_thread_runner is not None:
             return self.main_thread_runner(fn)
         return fn()
+
+    def _run_on_main_async(self, fn):
+        if self.main_thread_async is not None:
+            self.main_thread_async(fn)
+        else:
+            self._run_on_main(fn)
 
     def start(self):
         if self._server is not None:
@@ -135,13 +171,22 @@ class SimPulseHTTPServer(object):
 
                 if path == "/api/health":
                     from simpulse.interactions import is_injected
+                    diag = parent.bridge.get_diagnostics()
                     self._send_json({
                         "ok": True,
                         "mod": "SimPulse",
                         "interactionInjected": is_injected(),
+                        "useNativeSimMenu": bool(parent.store.data.get("settings", {}).get("useNativeSimMenu", False)),
+                        "cachedPortraits": len(parent.portraits.cached_sim_ids()) if parent.portraits else 0,
                         "lastActionDebug": getattr(parent.bridge, "_last_action_debug", {}),
+                        "recentDiagnostics": diag["diagnostics"][-10:],
+                        "recentNotifications": diag["notifications"][-10:],
                         "ts": time.time(),
                     })
+                    return
+
+                if path == "/api/diagnostics":
+                    self._send_json({"ok": True, **parent.bridge.get_diagnostics()})
                     return
 
                 if path.startswith("/api/portrait/"):
@@ -151,7 +196,7 @@ class SimPulseHTTPServer(object):
                         self.send_response(200)
                         self.send_header("Content-Type", "image/jpeg")
                         self.send_header("Content-Length", str(len(raw)))
-                        self.send_header("Cache-Control", "public, max-age=120")
+                        self.send_header("Cache-Control", "public, max-age=300")
                         self.end_headers()
                         self.wfile.write(raw)
                     else:
@@ -277,7 +322,19 @@ class SimPulseHTTPServer(object):
                         parent.backend.set_base_url(body["backendUrl"])
                         parent._backend_cache["ts"] = 0
                     updated = parent.store.update_settings(body)
+                    if body.get("useNativeSimMenu") is True:
+                        parent.store.push_event("close_sim_menu", {"reason": "native_mode_enabled", "ts": time.time()})
                     self._send_json({"ok": True, "settings": updated})
+                    return
+
+                if path == "/api/notify":
+                    ev_id = body.get("eventId") or "ui_{}".format(int(time.time() * 1000))
+                    title = body.get("title") or "SimPulse"
+                    msg = body.get("body") or ""
+                    sid = body.get("simId")
+                    urg = body.get("urgency") or "default"
+                    res = parent._run_on_main(lambda: parent.bridge.show_native_notification(ev_id, title, msg, sim_id=sid, urgency=urg))
+                    self._send_json(res or {"ok": True})
                     return
 
                 if path == "/api/memory":
@@ -364,10 +421,14 @@ class SimPulseHTTPServer(object):
                     return
 
                 if path == "/api/chat/send":
+                    t_req0 = time.time()
                     ai_reply = None
                     ai_replies = None
+                    backend_timings = {}
                     is_grp = bool(body.get("isGroup", False))
                     parts = body.get("participants", [])
+                    rel_deltas = []
+                    t_bk0 = time.time()
                     if parent.backend and not body.get("simulateError"):
                         tid = body.get("threadId", "default")
                         with parent.store.lock:
@@ -394,16 +455,19 @@ class SimPulseHTTPServer(object):
                                 for rr in (ai_replies or []):
                                     resp_sim = rr.get("responder") or {}
                                     if resp_sim.get("id") and (rr.get("friendshipDelta") or rr.get("romanceDelta")):
-                                        parent._run_on_main(lambda s=resp_sim.get("id"), fd=rr.get("friendshipDelta", 0), rd=rr.get("romanceDelta", 0): parent.bridge.apply_relationship_delta(s, fd, rd))
+                                        rel_deltas.append((resp_sim.get("id"), rr.get("friendshipDelta", 0), rr.get("romanceDelta", 0)))
                         else:
                             ai_res = parent.backend.post("/api/ai/chat", payload, timeout=22.0)
                             if ai_res and ai_res.get("ok"):
                                 ai_reply = ai_res
+                                backend_timings = ai_res.get("timings") or {}
                                 f_d = ai_res.get("friendshipDelta", 0)
                                 r_d = ai_res.get("romanceDelta", 0)
                                 resp_sim = ai_res.get("responder") or (parts[0] if parts else {})
                                 if (f_d or r_d) and resp_sim.get("id"):
-                                    parent._run_on_main(lambda s=resp_sim.get("id"), fd=f_d, rd=r_d: parent.bridge.apply_relationship_delta(s, fd, rd))
+                                    rel_deltas.append((resp_sim.get("id"), f_d, r_d))
+                    backend_ms = int((time.time() - t_bk0) * 1000)
+                    t_st0 = time.time()
                     res = parent.store.send_chat_message(
                         thread_id=body.get("threadId", "default"),
                         participants=parts,
@@ -411,6 +475,7 @@ class SimPulseHTTPServer(object):
                         is_group=is_grp,
                         text=body.get("text", ""),
                         active_sim_name=active_name,
+                        active_sim_gender=(game.get("activeSim") or {}).get("gender"),
                         game_time=game_time,
                         lot_name=lot_name,
                         invite_card=body.get("inviteCard"),
@@ -419,6 +484,32 @@ class SimPulseHTTPServer(object):
                         ai_reply=ai_reply,
                         ai_replies=ai_replies,
                     )
+                    store_ms = int((time.time() - t_st0) * 1000)
+                    # Non-blocking single-batch TS4 main-thread dispatch for deltas + native notification!
+                    if res.get("ok"):
+                        replies_list = res.get("replies") or []
+                        part_by_id = {str(p.get("id", "")): p for p in parts}
+                        def _post_chat_effects(deltas=rel_deltas, reps=replies_list, pmap=part_by_id):
+                            for sid, fd, rd in deltas:
+                                parent.bridge.apply_relationship_delta(sid, fd, rd)
+                            if reps:
+                                r0 = reps[0]
+                                sid = str(r0.get("senderId", ""))
+                                sim_obj = pmap.get(sid) or parent.bridge._find_contact_dict(sid) or {"id": sid, "name": r0.get("senderName", "Сим")}
+                                parent.bridge.show_native_notification(
+                                    "chat_reply_" + str(r0.get("id", "")),
+                                    ru_grammar.sim_replied(sim_obj),
+                                    str(r0.get("text", ""))[:160],
+                                    sim_id=sid,
+                                )
+                        parent._run_on_main_async(_post_chat_effects)
+                    total_ms = int((time.time() - t_req0) * 1000)
+                    res["timings"] = {
+                        "backendMs": backend_ms,
+                        "storeMs": store_ms,
+                        "totalMs": total_ms,
+                        **backend_timings,
+                    }
                     self._send_json(res)
                     return
 
@@ -443,15 +534,18 @@ class SimPulseHTTPServer(object):
 
                 if path == "/api/lot/approach":
                     targets = body.get("targets", [])
-                    parent._run_on_main(parent.bridge.restore_speed_after_input)
                     primary = targets[0] if targets else None
                     sid = primary.get("id") if isinstance(primary, dict) else (str(primary) if primary else "")
-                    tname = (primary.get("name") or primary.get("firstName") or "Персонаж") if isinstance(primary, dict) else "Персонаж"
+                    tname = (primary.get("name") or primary.get("firstName") or "Собеседник") if isinstance(primary, dict) else "Собеседник"
+                    tgender = primary.get("gender") if isinstance(primary, dict) else None
                     if not sid:
-                        self._send_json({"ok": False, "status": "failed", "reasonCode": "no_target", "reasonText": "Не выбран собеседник."})
+                        self._send_json({"ok": False, "status": "failed", "reasonCode": "no_target", "reasonText": "Не удалось подойти к симу: не выбран собеседник."})
                         return
-                    res = parent._run_on_main(lambda s=sid, n=tname: parent.bridge.begin_approach(s, n))
-                    self._send_json(res or {"ok": False, "status": "failed", "reasonCode": "error", "reasonText": "Не удалось начать подход."})
+                    def _do_approach(s=sid, n=tname, g=tgender):
+                        parent.bridge.restore_speed_after_input()
+                        return parent.bridge.begin_approach(s, n, g)
+                    res = parent._run_on_main(_do_approach)
+                    self._send_json(res or {"ok": False, "status": "failed", "reasonCode": "unknown", "reasonText": "Не удалось подойти к симу: причина неизвестна."})
                     return
 
                 if path == "/api/lot/approach/cancel":
@@ -466,28 +560,42 @@ class SimPulseHTTPServer(object):
                     return
 
                 if path == "/api/lot/say":
+                    t_req0 = time.time()
                     raw_targets = body.get("targets", [])
-                    chk = parent._run_on_main(lambda: parent.bridge.check_lot_targets(raw_targets)) or {"valid": raw_targets, "departed": []}
+                    t_pre0 = time.time()
+                    # Single batched main-thread call: verify targets AND ensure chatting
+                    def _pre_lot_say():
+                        chk_res = parent.bridge.check_lot_targets(raw_targets) or {"valid": raw_targets, "departed": []}
+                        vts = chk_res.get("valid") or []
+                        if not vts and chk_res.get("departed"):
+                            parent.bridge.restore_speed_after_input()
+                            return chk_res
+                        for vt in vts:
+                            vsid = vt.get("id") if isinstance(vt, dict) else str(vt)
+                            if vsid:
+                                parent.bridge.ensure_sims_chatting(vsid, force=False)
+                        return chk_res
+                    chk = parent._run_on_main(_pre_lot_say) or {"valid": raw_targets, "departed": []}
+                    bridge_pre_ms = int((time.time() - t_pre0) * 1000)
                     valid_targets = chk.get("valid") or []
                     departed = chk.get("departed") or []
                     if not valid_targets and departed:
-                        parent._run_on_main(parent.bridge.restore_speed_after_input)
-                        dep_name = departed[0].get("name", "Персонаж")
+                        dep = departed[0]
+                        dep_contact = parent.bridge._find_contact_dict(dep.get("id")) or dep
+                        err_msg = "Не удалось подойти к симу: {}".format(ru_grammar.sim_left_lot(dep_contact))
+                        parent.bridge.log_diagnostic("confirm_say", "sim_Chat", "target_left_lot", "target departed before say", err_msg, {"simId": str(dep.get("id", ""))})
+                        parent._run_on_main_async(lambda: parent.bridge.show_native_notification("lot_dep_{}_{}".format(dep.get("id"), int(time.time() // 2)), "Не удалось подойти к симу", "{} Реплика сохранена в черновике.".format(ru_grammar.sim_left_lot(dep_contact)), sim_id=dep.get("id")))
                         self._send_json({
                             "ok": False,
                             "ended": True,
-                            "reason": departed[0].get("reason", "departed"),
-                            "error": "{} уже ушёл(ла) слишком далеко — разговор на участке завершён.".format(dep_name),
+                            "reason": dep.get("reason", "departed"),
+                            "error": err_msg,
                         })
                         return
 
-                    # Immediately bring valid targets into a shared SocialGroup so they meet and stay talking
-                    for vt in valid_targets:
-                        vsid = vt.get("id") if isinstance(vt, dict) else str(vt)
-                        if vsid:
-                            parent._run_on_main(lambda s=vsid: parent.bridge.ensure_sims_chatting(s, force=False))
-
                     ai_replies = None
+                    backend_timings = {}
+                    t_bk0 = time.time()
                     if parent.backend:
                         ai_res = parent.backend.post("/api/ai/lot", {
                             "targets": valid_targets,
@@ -502,32 +610,54 @@ class SimPulseHTTPServer(object):
                                 "nearbySims": game.get("lot", {}).get("nearbySims", []),
                             },
                         }, timeout=22.0)
-                        # Restore game speed BEFORE executing animations so Sims start moving & reacting right away
-                        parent._run_on_main(parent.bridge.restore_speed_after_input)
                         if ai_res and ai_res.get("ok"):
                             ai_replies = ai_res.get("replies")
-                            for rr in (ai_replies or []):
-                                f_d = rr.get("friendshipDelta", 0)
-                                r_d = rr.get("romanceDelta", 0)
-                                act = rr.get("action", "none")
-                                sid = rr.get("simId")
-                                if (f_d or r_d) and sid:
-                                    parent._run_on_main(lambda s=sid, fd=f_d, rd=r_d: parent.bridge.apply_relationship_delta(s, fd, rd))
-                                if sid:
-                                    parent._run_on_main(lambda s=sid, a=act: parent.bridge.execute_sim_action(s, a))
-                                emo = rr.get("emotion")
-                                if emo and sid:
-                                    parent._run_on_main(lambda s=sid, e=emo: parent.bridge.apply_emotion_buff(s, e))
-                    else:
-                        parent._run_on_main(parent.bridge.restore_speed_after_input)
+                            backend_timings = ai_res.get("timings") or {}
+                    backend_ms = int((time.time() - t_bk0) * 1000)
+
                     res = parent.store.send_lot_say(
                         targets=valid_targets,
                         text=body.get("text", ""),
                         active_sim_name=active_name,
+                        active_sim_gender=(game.get("activeSim") or {}).get("gender"),
                         game_time=game_time,
                         lot_name=lot_name,
                         ai_replies=ai_replies,
                     )
+
+                    # Single non-blocking main-thread batch for restore speed, deltas, animations, buffs & native notifications
+                    bubbles_out = res.get("bubbles") or []
+                    tgt_by_id = {str(t.get("id", "")): t for t in valid_targets if isinstance(t, dict)}
+                    def _post_lot_effects(reps=ai_replies or [], bbls=bubbles_out, tmap=tgt_by_id):
+                        parent.bridge.restore_speed_after_input()
+                        for rr in reps:
+                            f_d = rr.get("friendshipDelta", 0)
+                            r_d = rr.get("romanceDelta", 0)
+                            act = rr.get("action", "none")
+                            sid = rr.get("simId")
+                            if (f_d or r_d) and sid:
+                                parent.bridge.apply_relationship_delta(sid, f_d, r_d)
+                            if sid:
+                                parent.bridge.execute_sim_action(sid, act)
+                            emo = rr.get("emotion")
+                            if emo and sid:
+                                parent.bridge.apply_emotion_buff(sid, emo)
+                        for b in bbls:
+                            sid = str(b.get("simId", ""))
+                            sim_obj = tmap.get(sid) or parent.bridge._find_contact_dict(sid) or {"id": sid, "name": b.get("simName", "Сим")}
+                            parent.bridge.show_native_notification(
+                                "lot_reply_" + str(b.get("id", "")),
+                                ru_grammar.sim_replied(sim_obj),
+                                str(b.get("text", ""))[:160],
+                                sim_id=sid,
+                            )
+                    parent._run_on_main_async(_post_lot_effects)
+                    res["timings"] = {
+                        "bridgePreMs": bridge_pre_ms,
+                        "backendMs": backend_ms,
+                        "totalMs": int((time.time() - t_req0) * 1000),
+                        **backend_timings,
+                    }
                     self._send_json(res)
                     return
 
@@ -812,10 +942,14 @@ class SimPulseHTTPServer(object):
                     caller = contacts[0] if contacts else {
                         "id": "demo_elena",
                         "name": "Елена Соколова",
+                        "firstName": "Елена",
+                        "gender": "female",
                         "mood": "Счастье",
                         "accent": "#ec6b8a",
                     }
-                    parent.store.push_event("incoming_call", {"caller": caller})
+                    ev_id = "demo_call_{}".format(int(time.time() * 10))
+                    parent.store.push_event("incoming_call", {"caller": caller, "eventId": ev_id})
+                    parent._run_on_main_async(lambda c=caller, e=ev_id: parent.bridge.show_native_notification(e, ru_grammar.sim_called(c), "Входящий звонок SimPulse.", sim_id=c.get("id")))
                     self._send_json({"ok": True, "caller": caller})
                     return
 

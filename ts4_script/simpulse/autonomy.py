@@ -4,6 +4,8 @@ import threading
 import time
 import uuid
 
+from simpulse import ru_grammar
+
 
 FREQ_SECONDS = {
     "low": 180,
@@ -15,12 +17,20 @@ FREQ_SECONDS = {
 class SimAutonomyEngine(object):
     """Drives autonomous Sim SMS, on-lot speech bubbles, incoming calls, and City Feed posts."""
 
-    def __init__(self, store, bridge, backend):
+    def __init__(self, store, bridge, backend, main_thread_async=None):
         self.store = store
         self.bridge = bridge
         self.backend = backend
+        self.main_thread_async = main_thread_async
         self._last_tick = time.time()
         self._busy = False
+
+    def _notify_native(self, event_id, title, body, sim_id=None):
+        fn = lambda: self.bridge.show_native_notification(event_id, title, body, sim_id=sim_id)
+        if self.main_thread_async is not None:
+            self.main_thread_async(fn)
+        else:
+            fn()
 
     def maybe_tick(self):
         settings = self.store.data.get("settings", {})
@@ -80,9 +90,10 @@ class SimAutonomyEngine(object):
                         "lotName": lot_name,
                         "gameTime": game_time,
                     }, timeout=20.0) if self.backend else None
+                    agree_txt = ru_grammar.pick(pair[1], "Согласен! Люблю атмосферу этого района.", "Согласна! Люблю атмосферу этого района.", "Точно! Люблю атмосферу этого района.")
                     bubbles = (b_res or {}).get("bubbles") or [
                         {"id": "b-" + uuid.uuid4().hex[:6], "simId": pair[0]["id"], "simName": pair[0]["name"], "text": "Отличный вечер сегодня, правда?"},
-                        {"id": "b-" + uuid.uuid4().hex[:6], "simId": pair[1]["id"], "simName": pair[1]["name"], "text": "Согласен(на)! Люблю атмосферу этого района."},
+                        {"id": "b-" + uuid.uuid4().hex[:6], "simId": pair[1]["id"], "simName": pair[1]["name"], "text": agree_txt},
                     ]
                     for b in bubbles:
                         b.setdefault("id", "b-" + uuid.uuid4().hex[:6])
@@ -104,7 +115,7 @@ class SimAutonomyEngine(object):
                     "gameTime": game_time,
                 }, timeout=20.0)
 
-            text = (res or {}).get("text") or self._local_fallback_text(chosen_kind, actor, lot_name)
+            text = (res or {}).get("text") or self._local_fallback_text(chosen_kind, actor, lot_name, active_sim=active_sim)
             mode = (res or {}).get("mode", "fallback")
 
             if chosen_kind == "sms":
@@ -112,7 +123,9 @@ class SimAutonomyEngine(object):
             elif chosen_kind == "lot_bubble":
                 self._deliver_autonomous_bubble(actor, text, game_time, lot_name, mode)
             elif chosen_kind == "call":
-                self.store.push_event("incoming_call", {"caller": actor, "greeting": text, "mode": mode})
+                call_ev_id = "auto_call_" + uuid.uuid4().hex[:8]
+                self.store.push_event("incoming_call", {"caller": actor, "greeting": text, "mode": mode, "eventId": call_ev_id})
+                self._notify_native(call_ev_id, ru_grammar.sim_called(actor), text[:140], sim_id=actor.get("id"))
             elif chosen_kind == "feed_post":
                 # If backend didn't already create the post, save locally
                 if not (res and res.get("post")):
@@ -126,22 +139,34 @@ class SimAutonomyEngine(object):
         finally:
             self._busy = False
 
-    def _local_fallback_text(self, kind, actor, lot_name):
+    def _local_fallback_text(self, kind, actor, lot_name, active_sim=None):
+        g = ru_grammar.resolve_gender(actor)
+        ag = ru_grammar.resolve_gender(active_sim)
         if kind == "sms":
             return random.choice([
-                "Привет! Как проходит день? Думал(а) заглянуть в парк ближе к вечеру.",
-                "Эй, ты сейчас свободен(на)? Есть отличная идея на выходные!",
-                "Только что вспомнил(а) наш последний разговор — напиши, как освободишься!",
+                ru_grammar.pick(g, "Привет! Как проходит день? Думал заглянуть в парк ближе к вечеру.", "Привет! Как проходит день? Думала заглянуть в парк ближе к вечеру.", "Привет! Как проходит день? Есть идея заглянуть в парк ближе к вечеру."),
+                ru_grammar.pick(ag, "Эй, ты сейчас свободен? Есть отличная идея на выходные!", "Эй, ты сейчас свободна? Есть отличная идея на выходные!", "Эй, есть минутка? Появилась отличная идея на выходные!"),
+                ru_grammar.pick(g, "Только что вспомнил наш последний разговор — напиши, как освободишься!", "Только что вспомнила наш последний разговор — напиши, как освободишься!", "Приятно вспоминать наш последний разговор — напиши, как освободишься!"),
             ])
         if kind == "lot_bubble":
             return random.choice([
                 "Какая сегодня отличная атмосфера здесь, правда?",
-                "Кстати, я как раз хотел(а) с тобой кое-что обсудить!",
+                ru_grammar.pick(g, "Кстати, я как раз хотел с тобой кое-что обсудить!", "Кстати, я как раз хотела с тобой кое-что обсудить!", "Кстати, есть кое-что интересное, что стоит обсудить!"),
                 "Надеюсь, день у тебя складывается отлично.",
             ])
         if kind == "call":
-            return "Привет! Хотел(а) услышать твой голос — есть минутка поболтать?"
-        return "Заглянул(а) сегодня в {} — вокруг столько всего интересного! #SimPulse #Город".format(lot_name)
+            return ru_grammar.pick(
+                g,
+                "Привет! Хотел услышать твой голос — есть минутка поболтать?",
+                "Привет! Хотела услышать твой голос — есть минутка поболтать?",
+                "Привет! Есть минутка поболтать по телефону?",
+            )
+        return ru_grammar.pick(
+            g,
+            "Заглянул сегодня в {} — вокруг столько всего интересного! #SimPulse #Город".format(lot_name),
+            "Заглянула сегодня в {} — вокруг столько всего интересного! #SimPulse #Город".format(lot_name),
+            "Сегодня в {} вокруг столько всего интересного! #SimPulse #Город".format(lot_name),
+        )
 
     def _deliver_autonomous_sms(self, actor, text, game_time, lot_name, mode):
         now = int(time.time())
@@ -158,8 +183,9 @@ class SimAutonomyEngine(object):
                     "messages": [],
                 }
                 self.store.data["threads"][tid] = th
+            msg_id = "m-" + uuid.uuid4().hex[:8]
             th["messages"].append({
-                "id": "m-" + uuid.uuid4().hex[:8],
+                "id": msg_id,
                 "senderId": str(actor.get("id", "sim")),
                 "senderName": actor.get("name", "Сим"),
                 "text": text,
@@ -191,6 +217,7 @@ class SimAutonomyEngine(object):
             "senderName": actor.get("name", "Сим"),
             "text": text,
         })
+        self._notify_native("auto_sms_" + msg_id, ru_grammar.sim_wrote(actor), text[:150], sim_id=actor.get("id"))
 
     def _deliver_autonomous_bubble(self, actor, text, game_time, lot_name, mode):
         now = int(time.time())
@@ -221,3 +248,4 @@ class SimAutonomyEngine(object):
             })
             self.store.save()
         self.store.push_event("autonomous_bubble", {"bubble": bubble})
+        self._notify_native("auto_bubble_" + bubble["id"], ru_grammar.sim_said(actor), text[:150], sim_id=actor.get("id"))
