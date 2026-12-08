@@ -1006,6 +1006,68 @@ input, textarea {
 .chat-quick-bar::-webkit-scrollbar {
   display: none;
 }
+
+/* ==================== FULLSCREEN CLICK-THROUGH CAMERA VIEWFINDER ==================== */
+.camera-viewfinder-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+}
+.vf-bracket {
+  position: fixed;
+  border-radius: 2px;
+  box-shadow: 0 0 10px rgba(0, 0, 0, 0.72);
+  pointer-events: auto;
+  transition: background 120ms ease;
+}
+.vf-top-bar {
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  max-width: 94vw;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: rgba(11, 17, 32, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+}
+.vf-bottom-bar {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(11, 17, 32, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.52);
+  pointer-events: auto;
+}
+.vf-top-bar button,
+.vf-bottom-bar button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.vf-divider {
+  width: 1px;
+  height: 20px;
+  background: rgba(255, 255, 255, 0.16);
+}
+.vf-shutter {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+}
 .quick-chip {
   padding: 4px 9px;
   border-radius: 99px;

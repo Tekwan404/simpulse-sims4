@@ -108,13 +108,22 @@ window.SimPulseBridge = (function () {
   }
 
   const _captureWaiters = {};
-  function requestCapture(fileName) {
+  function requestCapture(fileName, cropRect) {
     if (!hasHost) return Promise.resolve(null);
     return new Promise((resolve) => {
-      const timer = setTimeout(() => { delete _captureWaiters[fileName]; resolve(null); }, 2200);
+      const timer = setTimeout(() => { delete _captureWaiters[fileName]; resolve(null); }, 2600);
       _captureWaiters[fileName] = (ok) => { clearTimeout(timer); resolve(ok ? fileName : null); };
-      postHost('CAPTURE:' + fileName);
+      if (cropRect && typeof cropRect.rx === 'number') {
+        const payload = `${fileName}|${cropRect.rx.toFixed(4)}|${cropRect.ry.toFixed(4)}|${cropRect.rw.toFixed(4)}|${cropRect.rh.toFixed(4)}`;
+        postHost('CAPTURE:' + payload);
+      } else {
+        postHost('CAPTURE:' + fileName);
+      }
     });
+  }
+
+  function toggleFreeCamera() {
+    postHost('TOGGLE_TS4_TAB_CAM');
   }
 
   function onHostMessage(cb) {
@@ -146,6 +155,7 @@ window.SimPulseBridge = (function () {
     setInputFocus,
     refocusGame,
     requestCapture,
+    toggleFreeCamera,
     onHostMessage,
   };
 })();

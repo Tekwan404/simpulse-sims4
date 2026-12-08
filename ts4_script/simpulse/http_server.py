@@ -744,6 +744,12 @@ class SimPulseHTTPServer(object):
                     self._send_json(res or {"ok": True})
                     return
 
+                if path == "/api/camera/focus":
+                    sid = body.get("simId")
+                    res = parent._run_on_main(lambda: parent.bridge.focus_camera_on_sim(sid))
+                    self._send_json(res or {"ok": False, "error": "Не удалось навести камеру."})
+                    return
+
                 if path == "/api/photos/capture":
                     photo = parent.store.capture_demo_photo(
                         mode=body.get("mode", "photo"),
@@ -894,42 +900,46 @@ class SimPulseHTTPServer(object):
                     return
 
                 if path == "/api/bank/transfer":
-                    amt = abs(int(body.get("amount") or 100))
-                    is_live = bool(parent.store.data["settings"].get("bankLiveMode", False))
-                    target_id = body.get("simId")
-                    if is_live:
-                        f_res = parent._run_on_main(lambda: parent.bridge.modify_household_funds(-amt, target_sim_id=target_id))
-                        if not (f_res and f_res.get("ok")):
-                            self._send_json({"ok": False, "error": (f_res or {}).get("error", "Не удалось выполнить перевод.")})
-                            return
-                        if target_id:
-                            parent._run_on_main(lambda: parent.bridge.apply_relationship_delta(target_id, 3, 0))
-                    tx = parent.store.demo_bank_transfer(body.get("person"), amt, is_live=is_live, title=body.get("title"))
-                    self._send_json({"ok": True, "tx": tx, "live": is_live})
+                    try:
+                        amt = int(body.get("amount") or 0)
+                    except Exception:
+                        amt = 0
+                    target_id = str(body.get("simId") or "").strip()
+                    tkey = str(body.get("transferId") or "").strip()
+                    if not tkey:
+                        import uuid
+                        tkey = "tr-" + uuid.uuid4().hex[:10]
+                    f_res = parent._run_on_main(
+                        lambda: parent.bridge.transfer_household_funds(target_id, amt, transfer_key=tkey, game_time=game_time)
+                    )
+                    if not (f_res and f_res.get("ok")):
+                        self._send_json({"ok": False, "error": (f_res or {}).get("error", "Не удалось выполнить перевод.")})
+                        return
+                    tx = None
+                    if not f_res.get("duplicate"):
+                        tx = parent.store.record_bank_transfer(
+                            transfer_key=tkey,
+                            sim_id=target_id,
+                            person=f_res.get("recipientName") or body.get("person") or "Сим",
+                            amount=amt,
+                            game_time=game_time,
+                            balance_after=f_res.get("funds"),
+                            title=body.get("title") or "Перевод симу",
+                        )
+                    self._send_json({
+                        "ok": True,
+                        "duplicate": bool(f_res.get("duplicate")),
+                        "tx": tx,
+                        "funds": f_res.get("funds"),
+                        "reaction": f_res.get("reaction"),
+                        "recipientName": f_res.get("recipientName"),
+                        "recipientOnLot": bool(f_res.get("recipientOnLot")),
+                        "friendshipDelta": f_res.get("friendshipDelta", 0),
+                    })
                     return
 
-                if path == "/api/bank/loan_take":
-                    amt = max(100, abs(int(body.get("amount") or 1000)))
-                    is_live = bool(parent.store.data["settings"].get("bankLiveMode", False))
-                    if is_live:
-                        f_res = parent._run_on_main(lambda: parent.bridge.modify_household_funds(amt))
-                        if not (f_res and f_res.get("ok")):
-                            self._send_json({"ok": False, "error": (f_res or {}).get("error", "Не удалось зачислить займ.")})
-                            return
-                    loan, tx = parent.store.take_loan(body.get("title"), amt, is_live=is_live)
-                    self._send_json({"ok": True, "loan": loan, "tx": tx, "live": is_live})
-                    return
-
-                if path == "/api/bank/loan_pay":
-                    amt = max(50, abs(int(body.get("amount") or 250)))
-                    is_live = bool(parent.store.data["settings"].get("bankLiveMode", False))
-                    if is_live:
-                        f_res = parent._run_on_main(lambda: parent.bridge.modify_household_funds(-amt))
-                        if not (f_res and f_res.get("ok")):
-                            self._send_json({"ok": False, "error": (f_res or {}).get("error", "Недостаточно средств для платежа.")})
-                            return
-                    loan, tx = parent.store.pay_loan(body.get("loanId"), amt, is_live=is_live)
-                    self._send_json({"ok": True, "loan": loan, "tx": tx, "live": is_live})
+                if path in ("/api/bank/loan_take", "/api/bank/loan_pay"):
+                    self._send_json({"ok": False, "error": "Операция отключена — используйте реальные переводы бюджета семьи."})
                     return
 
                 if path == "/api/history/clear":

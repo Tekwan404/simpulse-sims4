@@ -28,22 +28,29 @@ const state = {
       screenX: 0.34, screenY: 0.48, onScreen: true,
     },
     contacts: [
-      { id: 'sim_1', name: 'Елена Соколова', firstName: 'Елена', gender: 'female', mood: 'Счастье', onLot: true, distance: 2.1, inChatGroup: true, friendship: 74, romance: 18, traits: ['Весёлая', 'Меломанка'], bio: 'Обожает уютные кофейни и прогулки в парке.', accent: '#ec6b8a', screenX: 0.64, screenY: 0.44, onScreen: true },
-      { id: 'sim_2', name: 'Марк Громов', firstName: 'Марк', gender: 'male', mood: 'Уверенность', onLot: true, distance: 14.8, inChatGroup: false, friendship: 62, romance: 0, traits: ['Мастер', 'Гурман'], bio: 'Играет в шахматы в парке по вечерам.', accent: '#46b99c', screenX: 0.78, screenY: 0.42, onScreen: true },
-      { id: 'sim_3', name: 'Алиса Ветрова', firstName: 'Алиса', gender: 'female', mood: 'Вдохновение', onLot: false, distance: null, inChatGroup: false, friendship: 51, romance: 5, traits: ['Книжный червь'], bio: 'Журналистка из Сан Мишуно.', accent: '#9b72f2', screenX: 0.36, screenY: 0.42, onScreen: false },
+      { id: 'sim_1', name: 'Елена Соколова', firstName: 'Елена', gender: 'female', mood: 'Счастье', onLot: true, distance: 2.1, inChatGroup: true, isAcquaintance: true, hasRelationship: true, friendship: 74, romance: 18, relBits: ['Хорошие друзья'], traits: ['Весёлая', 'Меломанка'], bio: 'Обожает уютные кофейни и прогулки в парке.', accent: '#ec6b8a', screenX: 0.64, screenY: 0.44, onScreen: true },
+      { id: 'sim_2', name: 'Марк Громов', firstName: 'Марк', gender: 'male', mood: 'Уверенность', onLot: true, distance: 14.8, inChatGroup: false, isAcquaintance: true, hasRelationship: true, friendship: 62, romance: 0, relBits: ['Друзья'], traits: ['Мастер', 'Гурман'], bio: 'Играет в шахматы в парке по вечерам.', accent: '#46b99c', screenX: 0.78, screenY: 0.42, onScreen: true },
+      { id: 'sim_stranger', name: 'Случайный Прохожий', firstName: 'Прохожий', gender: 'male', mood: 'Обычное', onLot: true, distance: 6.0, inChatGroup: false, isAcquaintance: false, hasRelationship: false, friendship: null, romance: null, relBits: [], traits: ['Неизвестно'], bio: 'Незнакомец на участке.', accent: '#64748b', screenX: 0.22, screenY: 0.48, onScreen: true },
+      { id: 'sim_3', name: 'Алиса Ветрова', firstName: 'Алиса', gender: 'female', mood: 'Вдохновение', onLot: false, distance: null, inChatGroup: false, isAcquaintance: true, hasRelationship: true, friendship: 51, romance: 5, relBits: ['Знакомые'], traits: ['Книжный червь'], bio: 'Журналистка из Сан Мишуно.', accent: '#9b72f2', screenX: 0.36, screenY: 0.42, onScreen: false },
     ],
   },
   settings: { animations: true, bubbleSize: 'medium', bubbleDuration: 12, textSpeed: 1.0, bubbleOpacity: 0.94, topNotifications: true, phoneTheme: 'midnight', phoneCase: 'titanium', soundEnabled: false, language: 'ru', useNativeSimMenu: false },
   threads: {},
   diary: [
-    { id: 'demo-1', simIds: ['sim_2'], simNames: ['Марк Громов'], source: 'lot', text: 'Отличная партия в шахматы!', replyText: 'Спасибо, в следующий раз сыграем реванш.', timestamp: Math.floor(Date.now() / 1000) - 3600, gameTime: 'Вс 19:10', lotName: 'Центральный парк', isDemo: true }
+    { id: 'demo-1', simIds: ['sim_1'], simNames: ['Елена Соколова'], source: 'lot', text: 'Отличный кофе сегодня!', replyText: 'Согласна, уютное место.', timestamp: Math.floor(Date.now() / 1000) - 1800, gameTime: 'Вс 19:40', lotName: 'Центральный парк', isDemo: false },
+    { id: 'demo-2', simIds: ['sim_2'], simNames: ['Марк Громов'], source: 'lot', text: 'Отличная партия в шахматы!', replyText: 'Спасибо, в следующий раз сыграем реванш.', timestamp: Math.floor(Date.now() / 1000) - 3600, gameTime: 'Вс 19:10', lotName: 'Центральный парк', isDemo: false }
   ],
-  photos: [
-    { id: 'ph-1', title: 'Сумерки у набережной', mode: 'photo', lotName: 'Виллоу Крик · Парк', dateLabel: 'Сегодня · 19:20', participants: ['Sofia Ervin', 'Елена Соколова'], favorite: true, inMemory: true, palette: ['#162447', '#1f4068', '#e43f5a', '#f6c90e'], caption: 'Тёплый свет фонарей после дождя.' },
+  promises: [
+    { id: 'pr-1', simId: 'sim_1', simName: 'Елена Соколова', title: 'Сходить вместе в кофейню завтра', status: 'pending' },
+    { id: 'pr-2', simId: 'sim_2', simName: 'Марк Громов', title: 'Сыграть реванш в шахматы в пятницу', status: 'pending' },
   ],
-  notes: { world: 'Город живёт спокойным ритмом (Демо).', lot: 'Центральный парк Виллоу Крик (Демо).', household: 'Семья Sofia Ervin (Демо).' },
+  rumors: [
+    { id: 'rm-1', summary: 'В Виллоу Крик скоро откроется ночной фестиваль фонарей.', time: 'Сегодня' },
+  ],
+  photos: [],
+  notes: { world: 'Город живёт спокойным ритмом.', lot: 'Центральный парк Виллоу Крик.', household: 'Семья Sofia Ervin.' },
   bios: {}, rooms: [], timers: [], socialPosts: [],
-  bank: { balance: 14850, transactions: [], loans: [] },
+  bank: { transactions: [], processedKeys: [] },
   approach: null,
   phoneCall: null,
   events: [],
@@ -115,6 +122,42 @@ http.createServer((req, res) => {
     sendJson({ ok: true, clock: state.game.clock, aiDelayMs, callMode, approachMode, simMotion });
   });
 
+  if (url === '/api/camera/focus') return readBody(b => {
+    const c = state.game.contacts.find(x => x.id === b.simId);
+    sendJson({ ok: true, focused: b.simId || 'active', name: c ? c.firstName : state.game.activeSim.firstName });
+  });
+  if (url === '/api/photos/capture') return readBody(b => {
+    const p = {
+      id: 'ph_' + Date.now(),
+      title: 'Кадр · ' + (b.mode || 'photo'),
+      mode: b.mode || 'photo',
+      lotName: state.game.lot.name,
+      dateLabel: 'Вс 20:07',
+      participants: b.participants || [state.game.activeSim.name],
+      favorite: false,
+      inMemory: false,
+      imageUrl: '/api/portrait/sim_1.jpg',
+      caption: 'Снято через видоискатель SimPulse.',
+    };
+    state.photos.unshift(p);
+    sendJson({ ok: true, photo: p });
+  });
+  if (url === '/api/bank/transfer') return readBody(b => {
+    const amt = parseInt(b.amount || 0, 10);
+    const tkey = String(b.transferId || '');
+    if (tkey && state.bank.processedKeys.includes(tkey)) {
+      return sendJson({ ok: true, duplicate: true, funds: state.game.activeSim.funds });
+    }
+    const c = state.game.contacts.find(x => x.id === b.simId);
+    if (!c || !c.isAcquaintance) return sendJson({ ok: false, error: 'Переводы доступны только знакомым симам.' });
+    if (amt < 1) return sendJson({ ok: false, error: 'Укажите сумму больше §0.' });
+    if (amt > state.game.activeSim.funds) return sendJson({ ok: false, error: 'Недостаточно средств в бюджете семьи.' });
+    state.game.activeSim.funds -= amt;
+    if (tkey) state.bank.processedKeys.push(tkey);
+    const tx = { id: 'tx_' + Date.now(), type: 'out', title: 'Перевод симу', simId: c.id, person: c.name, amount: -amt, date: 'Вс 20:07', isDemo: false };
+    state.bank.transactions.unshift(tx);
+    sendJson({ ok: true, duplicate: false, tx, funds: state.game.activeSim.funds, recipientName: c.name, reaction: `Ого, спасибо огромное за перевод §${amt}! Очень выручила!` });
+  });
   if (url === '/api/settings') return readBody(b => { Object.assign(state.settings, b); sendJson({ ok: true, settings: state.settings }); });
   if (url === '/api/game/pause') return readBody(() => {
     if (savedSpeed === null) {
@@ -242,6 +285,9 @@ http.createServer((req, res) => {
   <button id="qa-call-fail" style="padding:3px 7px;cursor:pointer;">8. Call Fail</button>
   <button id="qa-open-settings" style="padding:3px 7px;cursor:pointer;">9. Mod Settings</button>
   <button id="qa-open-slow-dm" style="padding:3px 7px;cursor:pointer;">10. Slow DM (1.8s)</button>
+  <button id="qa-open-profile-elena" style="padding:3px 7px;cursor:pointer;">11. Profile Elena</button>
+  <button id="qa-open-bank" style="padding:3px 7px;cursor:pointer;">12. SimBank</button>
+  <button id="qa-open-camera" style="padding:3px 7px;cursor:pointer;">13. Camera VF</button>
   <span id="qa-status" style="margin-left:6px;color:#9ec5ff;">ready</span>
 </div>
 <script>
@@ -289,6 +335,23 @@ window.addEventListener('load', () => {
     if (a.ui.phoneLockTimer) { clearTimeout(a.ui.phoneLockTimer); a.ui.phoneLockTimer = null; }
     a.ui.phoneStack = [{ screen: 'home' }, { screen: 'chats' }, { screen: 'chat', threadId: tid }];
     a.renderPhone();
+  };
+  document.getElementById('qa-open-profile-elena').onclick = (e) => {
+    e.stopPropagation();
+    const a = window.__SimPulseApp;
+    a.openProfileModal(a.state.game.contacts[0]);
+  };
+  document.getElementById('qa-open-bank').onclick = (e) => {
+    e.stopPropagation();
+    const a = window.__SimPulseApp;
+    a.togglePhone(true);
+    if (a.ui.phoneLockTimer) { clearTimeout(a.ui.phoneLockTimer); a.ui.phoneLockTimer = null; }
+    a.ui.phoneStack = [{ screen: 'home' }, { screen: 'bank' }];
+    a.renderPhone();
+  };
+  document.getElementById('qa-open-camera').onclick = (e) => {
+    e.stopPropagation();
+    window.__SimPulseApp.openCameraViewfinder();
   };
 });
 </script>`;

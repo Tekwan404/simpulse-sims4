@@ -31,6 +31,8 @@ DEFAULT_SETTINGS = {
     "topNotifications": True,
     "autoReplies": True,
     "autoReplyFreq": "normal",    # low | normal | high
+    "autonomyGlobalCooldownSec": 180,
+    "autonomyPerSenderCooldownSec": 600,
     "replyHints": True,
     "groupTalks": True,
     "phoneTheme": "midnight",     # midnight | aurora | sunset | slate
@@ -97,47 +99,7 @@ class SimPulseStore(object):
                     "isDemo": True,
                 },
             ],
-            "photos": [
-                {
-                    "id": "photo-demo-1",
-                    "title": "Сумерки у набережной",
-                    "mode": "photo",
-                    "lotName": "Виллоу Крик · Центральный парк",
-                    "dateLabel": "Сегодня · 19:20",
-                    "participants": ["Активный сим", "Елена Соколова"],
-                    "favorite": True,
-                    "inMemory": True,
-                    "palette": ["#162447", "#1f4068", "#e43f5a", "#f6c90e"],
-                    "caption": "Тёплый свет фонарей после дождя.",
-                    "isDemo": True,
-                },
-                {
-                    "id": "photo-demo-2",
-                    "title": "Кофе на веранде",
-                    "mode": "selfie",
-                    "lotName": "Домашний участок",
-                    "dateLabel": "Вчера · 10:05",
-                    "participants": ["Активный сим"],
-                    "favorite": False,
-                    "inMemory": False,
-                    "palette": ["#2b2e4a", "#e84545", "#903749", "#f8b500"],
-                    "caption": "Спокойное утро перед рабочим днём.",
-                    "isDemo": True,
-                },
-                {
-                    "id": "photo-demo-3",
-                    "title": "Вечерняя компания",
-                    "mode": "group",
-                    "lotName": "Оазис Спрингс · Бар",
-                    "dateLabel": "3 дня назад · 21:40",
-                    "participants": ["Активный сим", "Марк Громов", "Алиса Ветрова"],
-                    "favorite": True,
-                    "inMemory": True,
-                    "palette": ["#0f3460", "#533483", "#e94560", "#ffd369"],
-                    "caption": "Лучший вечер недели в баре.",
-                    "isDemo": True,
-                },
-            ],
+            "photos": [],
             "notes": {
                 "world": "Город живёт спокойным ритмом: соседи часто собираются у парка, а по вечерам в центре зажигаются тёплые гирлянды.",
                 "lot": "Уютный дом с просторной гостиной и террасой. Хорошее место для вечерних разговоров.",
@@ -215,15 +177,12 @@ class SimPulseStore(object):
                 },
             ],
             "bank": {
-                "balance": 14850,
-                "transactions": [
-                    {"id": "tx-1", "type": "in", "title": "Гонорар за проект", "person": "Студия Виллоу", "amount": 2400, "date": "Сегодня", "isDemo": True},
-                    {"id": "tx-2", "type": "out", "title": "Кофейня у парка", "person": "Бариста Ли", "amount": -85, "date": "Вчера", "isDemo": True},
-                    {"id": "tx-3", "type": "out", "title": "Перевод другу", "person": "Елена Соколова", "amount": -350, "date": "2 дня назад", "isDemo": True},
-                ],
-                "loans": [
-                    {"id": "loan-1", "title": "Ипотека · Уютный дом (Демо)", "remaining": 8200, "rate": "4.5%", "nextPayment": 420}
-                ],
+                "transactions": [],
+                "processedKeys": [],
+            },
+            "autonomyCooldowns": {
+                "lastIncomingTs": 0,
+                "bySender": {},
             },
         }
 
@@ -240,6 +199,24 @@ class SimPulseStore(object):
                 for k, v in DEFAULT_SETTINGS.items():
                     if k not in loaded["settings"]:
                         loaded["settings"][k] = v
+                # Clean legacy demo bank transactions, demo balance, and fake loans
+                bank = loaded.get("bank")
+                if not isinstance(bank, dict):
+                    bank = {"transactions": [], "processedKeys": []}
+                bank["transactions"] = [
+                    tx for tx in (bank.get("transactions") or [])
+                    if not tx.get("isDemo") and "(Демо)" not in str(tx.get("title", ""))
+                ]
+                bank.pop("balance", None)
+                bank.pop("loans", None)
+                if not isinstance(bank.get("processedKeys"), list):
+                    bank["processedKeys"] = []
+                loaded["bank"] = bank
+                # Clean legacy fake SVG demo photos
+                if isinstance(loaded.get("photos"), list):
+                    loaded["photos"] = [p for p in loaded["photos"] if not p.get("isDemo")]
+                if not isinstance(loaded.get("autonomyCooldowns"), dict):
+                    loaded["autonomyCooldowns"] = {"lastIncomingTs": 0, "bySender": {}}
                 return loaded
             except Exception:
                 pass
@@ -600,81 +577,46 @@ class SimPulseStore(object):
             self.save()
             return post
 
-    def demo_bank_transfer(self, person, amount, is_live=False, title=None):
+    def has_processed_transfer(self, transfer_key):
+        tkey = str(transfer_key or "").strip()
+        if not tkey:
+            return False
         with self.lock:
-            amt = abs(int(amount or 100))
+            keys = self.data.setdefault("bank", {}).setdefault("processedKeys", [])
+            return tkey in keys
+
+    def record_bank_transfer(self, transfer_key, sim_id, person, amount, game_time="", balance_after=None, title=None):
+        with self.lock:
+            amt = abs(int(amount or 0))
+            bank = self.data.setdefault("bank", {"transactions": [], "processedKeys": []})
+            keys = bank.setdefault("processedKeys", [])
+            tkey = str(transfer_key or "").strip()
+            if tkey:
+                if tkey in keys:
+                    for existing in bank.get("transactions", []):
+                        if existing.get("transferKey") == tkey:
+                            return existing
+                    return None
+                keys.append(tkey)
+                if len(keys) > 200:
+                    bank["processedKeys"] = keys[-200:]
             tx = {
                 "id": "tx-" + uuid.uuid4().hex[:8],
+                "transferKey": tkey,
                 "type": "out",
-                "title": title or ("Перевод из бюджета семьи" if is_live else "Демо-перевод (не меняет бюджет)"),
+                "title": title or "Перевод симу",
+                "simId": str(sim_id or ""),
                 "person": person or "Получатель",
                 "amount": -amt,
-                "date": "Только что",
-                "isDemo": not bool(is_live),
+                "balanceAfter": int(balance_after) if balance_after is not None else None,
+                "date": game_time or "Только что",
+                "ts": int(time.time()),
+                "isDemo": False,
             }
-            if not is_live:
-                self.data["bank"]["balance"] = max(0, int(self.data["bank"].get("balance", 14850)) - amt)
-            self.data["bank"]["transactions"].insert(0, tx)
+            bank.setdefault("transactions", []).insert(0, tx)
+            bank["transactions"] = bank["transactions"][:100]
             self.save()
             return tx
-
-    def take_loan(self, title, amount, is_live=False):
-        with self.lock:
-            amt = max(100, abs(int(amount or 1000)))
-            loan = {
-                "id": "loan-" + uuid.uuid4().hex[:6],
-                "title": title or ("Кредит SimBank" if is_live else "Кредит SimBank (Демо)"),
-                "remaining": int(amt * 1.05),
-                "rate": "5.0%",
-                "nextPayment": max(100, int(amt * 0.1)),
-                "isLive": bool(is_live),
-            }
-            self.data["bank"].setdefault("loans", []).insert(0, loan)
-            tx = {
-                "id": "tx-" + uuid.uuid4().hex[:8],
-                "type": "in",
-                "title": "Выдача займа" + ("" if is_live else " (Демо)"),
-                "person": "SimBank",
-                "amount": amt,
-                "date": "Только что",
-                "isDemo": not bool(is_live),
-            }
-            if not is_live:
-                self.data["bank"]["balance"] = int(self.data["bank"].get("balance", 14850)) + amt
-            self.data["bank"]["transactions"].insert(0, tx)
-            self.save()
-            return loan, tx
-
-    def pay_loan(self, loan_id, amount, is_live=False):
-        with self.lock:
-            amt = max(50, abs(int(amount or 250)))
-            loans = self.data["bank"].setdefault("loans", [])
-            paid = None
-            for i, l in enumerate(loans):
-                if l["id"] == loan_id:
-                    pay_amt = min(amt, int(l.get("remaining", amt)))
-                    l["remaining"] = max(0, int(l.get("remaining", 0)) - pay_amt)
-                    paid = (l, pay_amt)
-                    if l["remaining"] == 0:
-                        loans.pop(i)
-                    break
-            if not paid:
-                return None, None
-            l, pay_amt = paid
-            tx = {
-                "id": "tx-" + uuid.uuid4().hex[:8],
-                "type": "out",
-                "title": "Погашение займа" + ("" if is_live else " (Демо)"),
-                "person": "SimBank",
-                "amount": -pay_amt,
-                "date": "Только что",
-                "isDemo": not bool(is_live),
-            }
-            if not is_live:
-                self.data["bank"]["balance"] = max(0, int(self.data["bank"].get("balance", 14850)) - pay_amt)
-            self.data["bank"]["transactions"].insert(0, tx)
-            self.save()
-            return l, tx
 
     def clear_history(self):
         with self.lock:

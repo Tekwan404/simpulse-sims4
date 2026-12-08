@@ -71,6 +71,13 @@
       cameraGrid: true,
       cameraTimer: 0,
       cameraZoom: '1x',
+      cameraViewfinder: false,
+      cameraCountdown: 0,
+      cameraCapturing: false,
+      cameraFlash: false,
+      bankTransferBusy: false,
+      bankRecipientId: null,
+      bankAmountDraft: '250',
       photoTab: 'all',
       selectedPhotoId: null,
       feedTab: 'for_you',
@@ -345,12 +352,64 @@
         this.openProfileModal(this.state.game.activeSim);
         return;
       }
+      if (appId === 'camera') {
+        this.openCameraViewfinder();
+        return;
+      }
       this.ui.phoneSheet = null;
       this.ui.selectedPhotoId = null;
       this.ui.feedSub = 'list';
       this.ui.groupCreateMode = false;
       this.ui.phoneStack.push({ screen: appId });
       this.renderPhone();
+    },
+
+    renderCameraViewfinder() {
+      const layer = document.getElementById('camera-viewfinder-layer');
+      const settingsBtn = document.getElementById('hud-settings-btn');
+      if (!layer) return;
+      if (!this.ui.cameraViewfinder) {
+        layer.classList.add('hidden');
+        layer.innerHTML = '';
+        if (settingsBtn) settingsBtn.classList.remove('hidden');
+      } else {
+        layer.classList.remove('hidden');
+        layer.innerHTML = WorldUI.renderCameraViewfinder(this);
+        if (settingsBtn) settingsBtn.classList.add('hidden');
+      }
+      B.scheduleHitRectsSync();
+    },
+
+    openCameraViewfinder() {
+      this.ui.cameraViewfinder = true;
+      this.ui.cameraCountdown = 0;
+      this.ui.cameraCapturing = false;
+      this.ui.cameraFlash = false;
+      const phoneAnchor = document.getElementById('phone-anchor');
+      if (phoneAnchor) phoneAnchor.classList.add('closed');
+      if (this.ui.simMenuTarget) this.closeSimMenu(false);
+      this.renderCameraViewfinder();
+      B.refocusGame();
+    },
+
+    closeCameraViewfinder(reopenPhone, targetScreen) {
+      this.ui.cameraViewfinder = false;
+      this.ui.cameraCountdown = 0;
+      this.ui.cameraCapturing = false;
+      this.ui.cameraFlash = false;
+      this.renderCameraViewfinder();
+      if (reopenPhone) {
+        this.ui.phoneOpen = true;
+        const phoneAnchor = document.getElementById('phone-anchor');
+        if (phoneAnchor) phoneAnchor.classList.remove('closed');
+        if (targetScreen) {
+          this.ui.phoneStack = [{ screen: 'home' }, { screen: targetScreen }];
+        }
+        this.renderPhone();
+      } else {
+        this.togglePhone(false);
+      }
+      B.scheduleHitRectsSync();
     },
 
     phoneBack() {
@@ -1298,6 +1357,7 @@
     },
 
     handleEscape() {
+      if (this.ui.cameraViewfinder) { this.closeCameraViewfinder(true); return; }
       if (this.ui.sayModal) { this.closeSayModal(true); return; }
       if (this.ui.profileModal) { this.ui.profileModal = null; this.renderProfileModal(); B.refocusGame(); return; }
       if (this.ui.simMenuTarget) { this.closeSimMenu(true); return; }
@@ -1478,24 +1538,93 @@
         app.ui.cameraTimer = app.ui.cameraTimer === 0 ? 3 : (app.ui.cameraTimer === 3 ? 10 : 0);
         app.renderPhone();
         break;
+      case 'cam-cycle-timer': {
+        const seq = [0, 3, 5];
+        const nextIdx = (seq.indexOf(app.ui.cameraTimer || 0) + 1) % seq.length;
+        app.ui.cameraTimer = seq[nextIdx];
+        if (app.ui.cameraViewfinder) app.renderCameraViewfinder();
+        else app.renderPhone();
+        break;
+      }
       case 'cam-zoom':
         app.ui.cameraZoom = btn.getAttribute('data-val');
-        app.renderPhone();
+        if (app.ui.cameraViewfinder) app.renderCameraViewfinder();
+        else app.renderPhone();
         break;
       case 'cam-mode':
         app.ui.cameraMode = btn.getAttribute('data-val');
-        app.renderPhone();
+        if (app.ui.cameraViewfinder) app.renderCameraViewfinder();
+        else app.renderPhone();
+        break;
+      case 'cam-focus-sim': {
+        const sid = btn.getAttribute('data-sim') || 'active';
+        try {
+          const res = await B.apiPost('/api/camera/focus', { simId: sid });
+          if (res && res.ok) {
+            app.showToast('Камера', res.name ? ('Камера наведена: ' + res.name) : 'Камера наведена на сима');
+          }
+        } catch (e) {}
+        B.refocusGame();
+        break;
+      }
+      case 'cam-toggle-tab':
+        B.toggleFreeCamera();
+        break;
+      case 'cam-exit':
+        app.closeCameraViewfinder(true);
+        break;
+      case 'cam-open-gallery':
+        app.closeCameraViewfinder(true, 'photos');
         break;
       case 'cam-shutter': {
-        S.shutter();
-        const fname = 'shot_' + Date.now() + '.jpg';
-        const captured = await B.requestCapture(fname);
-        const res = await B.apiPost('/api/photos/capture', { mode: app.ui.cameraMode, imageFile: captured });
-        if (res && res.photo) {
-          app.state.photos.unshift(res.photo);
-          app.showIsland('📸 Снимок сохранён', { duration: 2200 });
-          app.showToast('Камера SimPulse', (captured ? 'Сохранён игровой кадр: ' : 'Создан снимок: ') + res.photo.title);
-          app.renderPhone();
+        if (app.ui.cameraCapturing) break;
+        app.ui.cameraCapturing = true;
+        const timerSec = app.ui.cameraTimer || 0;
+        if (timerSec > 0) {
+          for (let sec = timerSec; sec > 0; sec--) {
+            if (!app.ui.cameraViewfinder) { app.ui.cameraCapturing = false; break; }
+            app.ui.cameraCountdown = sec;
+            app.renderCameraViewfinder();
+            await new Promise(r => setTimeout(r, 1000));
+          }
+          app.ui.cameraCountdown = 0;
+        }
+        if (!app.ui.cameraViewfinder) { app.ui.cameraCapturing = false; break; }
+        try {
+          const frame = WorldUI.computeViewfinderFrame(app);
+          const cropRect = { rx: frame.rx, ry: frame.ry, rw: frame.rw, rh: frame.rh };
+          // Determine which Sims are currently inside the framed shot
+          const participants = [];
+          const activeSim = app.state.game.activeSim;
+          if (activeSim && activeSim.name) participants.push(activeSim.name);
+          for (const c of (app.state.game.contacts || [])) {
+            if (c.onLot && c.onScreen && typeof c.screenX === 'number' && typeof c.screenY === 'number') {
+              if (c.screenX >= frame.rx && c.screenX <= (frame.rx + frame.rw) && c.screenY >= frame.ry && c.screenY <= (frame.ry + frame.rh)) {
+                if (participants.indexOf(c.name) === -1) participants.push(c.name);
+              }
+            }
+          }
+          S.shutter();
+          app.ui.cameraFlash = true;
+          app.renderCameraViewfinder();
+          const fname = 'shot_' + Date.now() + '.jpg';
+          const captured = await B.requestCapture(fname, cropRect);
+          const res = await B.apiPost('/api/photos/capture', {
+            mode: app.ui.cameraMode,
+            imageFile: captured,
+            participants,
+          });
+          if (res && res.photo) {
+            app.state.photos.unshift(res.photo);
+            app.showIsland('📸 Кадр сохранён в галерею', { duration: 2200 });
+            app.showToast('Камера SimPulse', 'Кадр сохранён в галерею: ' + res.photo.title);
+          }
+        } finally {
+          app.ui.cameraCapturing = false;
+          setTimeout(() => {
+            app.ui.cameraFlash = false;
+            if (app.ui.cameraViewfinder) app.renderCameraViewfinder();
+          }, 180);
         }
         break;
       }
@@ -1671,45 +1800,60 @@
         app.renderSimMenu();
         break;
       }
+      case 'bank-open-for-sim': {
+        const sid = btn.getAttribute('data-sim') || '';
+        app.ui.bankRecipientId = sid;
+        app.ui.bankTab = 'transfer';
+        app.openApp('bank');
+        break;
+      }
       case 'bank-tab': app.ui.bankTab = btn.getAttribute('data-val'); app.renderPhone(); break;
       case 'bank-filter': app.ui.bankFilter = btn.getAttribute('data-val'); app.renderPhone(); break;
       case 'bank-send': {
+        if (app.ui.bankTransferBusy) break;
         const rec = document.getElementById('bank-recipient');
-        const amt = document.getElementById('bank-amount');
-        const rawVal = rec ? rec.value : '|Сим';
+        const amtEl = document.getElementById('bank-amount');
+        const rawVal = rec ? rec.value : '';
         const parts = rawVal.split('|');
-        const simId = parts.length > 1 ? parts[0] : null;
+        const simId = parts.length > 1 ? parts[0] : '';
         const person = parts.length > 1 ? parts[1] : rawVal;
-        const res = await B.apiPost('/api/bank/transfer', { simId, person, amount: amt ? amt.value : 100 });
-        if (res && !res.ok) {
-          app.showToast('СимБанк · Ошибка', res.error || 'Не удалось выполнить перевод.');
+        const amount = parseInt(amtEl ? amtEl.value : '0', 10);
+        const liveFunds = Number((app.state.game.activeSim && app.state.game.activeSim.funds) || 0);
+        if (!simId) {
+          app.showToast('СимБанк · Ошибка', 'Выберите знакомого сима для перевода.');
           break;
         }
-        await app.refreshState();
-        app.ui.bankTab = 'summary';
-        app.showToast('СимБанк', (res && res.live) ? 'Перевод выполнен из бюджета семьи (+3 дружбы)!' : 'Демо-перевод добавлен в историю.');
-        app.renderPhone();
-        break;
-      }
-      case 'bank-loan-take': {
-        const amt = parseInt(btn.getAttribute('data-amt') || '1000', 10);
-        const res = await B.apiPost('/api/bank/loan_take', { amount: amt, title: 'Займ SimBank §' + amt });
-        await app.refreshState();
-        app.showToast('СимБанк', (res && res.live) ? 'На счёт семьи зачислено §' + amt : 'Демо-займ оформлен на §' + amt);
-        app.renderPhone();
-        break;
-      }
-      case 'bank-loan-pay': {
-        const lid = btn.getAttribute('data-id');
-        const amt = parseInt(btn.getAttribute('data-amt') || '250', 10);
-        const res = await B.apiPost('/api/bank/loan_pay', { loanId: lid, amount: amt });
-        if (res && !res.ok) {
-          app.showToast('СимБанк · Ошибка', res.error || 'Недостаточно средств.');
+        if (!Number.isFinite(amount) || amount < 1) {
+          app.showToast('СимБанк · Ошибка', 'Введите корректную сумму больше §0.');
           break;
         }
-        await app.refreshState();
-        app.showToast('СимБанк', 'Внесён платёж по займу: §' + amt);
+        if (amount > liveFunds) {
+          app.showToast('СимБанк · Недостаточно средств', `В бюджете семьи сейчас §${liveFunds.toLocaleString('ru-RU')}.`);
+          break;
+        }
+        app.ui.bankAmountDraft = String(amount);
+        app.ui.bankTransferBusy = true;
         app.renderPhone();
+        const transferId = 'tr_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+        try {
+          const res = await B.apiPost('/api/bank/transfer', { simId, person, amount, transferId });
+          if (!res || !res.ok) {
+            app.showToast('СимБанк · Ошибка', (res && res.error) || 'Не удалось выполнить перевод.');
+            break;
+          }
+          if (typeof res.funds === 'number' && app.state.game.activeSim) {
+            app.state.game.activeSim.funds = res.funds;
+          }
+          await app.refreshState();
+          app.ui.bankTab = 'summary';
+          const reactSuffix = res.reaction ? ` · «${res.reaction}»` : '';
+          app.showToast('СимБанк · Перевод выполнен', `§${amount.toLocaleString('ru-RU')} → ${res.recipientName || person}${reactSuffix}`);
+        } catch (err) {
+          app.showToast('СимБанк · Ошибка', 'Сбой связи при переводе. Списание не подтверждено.');
+        } finally {
+          app.ui.bankTransferBusy = false;
+          app.renderPhone();
+        }
         break;
       }
       case 'room-create': {

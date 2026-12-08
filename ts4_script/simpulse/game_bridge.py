@@ -59,6 +59,8 @@ class GameBridge(object):
         self._notified_events = {}
         self._notification_log = []
         self._diag_log = []
+        self._bank_lock = threading.RLock()
+        self._processed_transfer_keys = set()
         self._cached_snapshot = self._demo_snapshot()
 
     def _demo_snapshot(self):
@@ -104,6 +106,8 @@ class GameBridge(object):
                     "onLot": True,
                     "distance": 2.2,
                     "inChatGroup": True,
+                    "isAcquaintance": True,
+                    "hasRelationship": True,
                     "friendship": 74,
                     "romance": 18,
                     "traits": ["Весёлая", "Меломанка", "Добрая"],
@@ -122,6 +126,8 @@ class GameBridge(object):
                     "onLot": True,
                     "distance": 3.4,
                     "inChatGroup": False,
+                    "isAcquaintance": True,
+                    "hasRelationship": True,
                     "friendship": 62,
                     "romance": 0,
                     "traits": ["Самоуверенный", "Мастер на все руки", "Гурман"],
@@ -138,6 +144,8 @@ class GameBridge(object):
                     "gender": "female",
                     "mood": "Игривость",
                     "onLot": False,
+                    "isAcquaintance": True,
+                    "hasRelationship": True,
                     "friendship": 51,
                     "romance": 5,
                     "traits": ["Амбициозная", "Любительница кошек", "Книжный червь"],
@@ -627,7 +635,7 @@ class GameBridge(object):
                     seen.add(sid)
                     candidates.append((sim_inst.sim_info, sim_inst, True))
 
-            # 2) Known Sims from relationship tracker
+            # 2) Known Sims from relationship tracker (only real acquaintances!)
             try:
                 rel_tracker = active_info.relationship_tracker
                 sim_info_mgr = services.sim_info_manager()
@@ -638,47 +646,23 @@ class GameBridge(object):
                         continue
                     other_info = sim_info_mgr.get(other_id)
                     if other_info is not None and not getattr(other_info, "is_baby", False):
-                        seen.add(osid)
-                        candidates.append((other_info, on_lot_map.get(osid), osid in on_lot_map))
+                        rel_data = self._read_sim_relationship(active_info, other_info)
+                        if rel_data["isAcquaintance"]:
+                            seen.add(osid)
+                            candidates.append((other_info, on_lot_map.get(osid), osid in on_lot_map))
             except Exception:
                 pass
 
-            # 3) Fallback: other household/world sims if list is still short
-            if len(contacts) + len(candidates) < 6:
-                try:
-                    for si in services.sim_info_manager().get_all():
-                        sid = str(si.sim_id)
-                        if sid in seen:
-                            continue
-                        if getattr(si, "is_human", True):
-                            seen.add(sid)
-                            candidates.append((si, on_lot_map.get(sid), sid in on_lot_map))
-                        if len(candidates) >= 18:
-                            break
-                except Exception:
-                    pass
-
-            for idx, (si, inst, on_lot) in enumerate(candidates[:24]):
+            for idx, (si, inst, on_lot) in enumerate(candidates[:36]):
                 sid = str(si.sim_id)
                 full_name = "{} {}".format(si.first_name, si.last_name).strip() or "Сим"
                 mood_ru, _ = self._translate_mood(si)
-                friendship = 25
-                romance = 0
-                rel_bits = []
-                try:
-                    rt = active_info.relationship_tracker
-                    rel = rt.get_relationship(si.sim_id) if hasattr(rt, "get_relationship") else None
-                    if rel is not None:
-                        rel_bits = self._get_rel_bits(rel)
-                        for tr in rel.relationship_track_tracker:
-                            tname = getattr(tr, "__name__", "").lower()
-                            val = int(tr.get_value())
-                            if "friendship" in tname:
-                                friendship = max(-100, min(100, val))
-                            elif "romance" in tname:
-                                romance = max(-100, min(100, val))
-                except Exception:
-                    pass
+                rel_data = self._read_sim_relationship(active_info, si)
+                is_acq = bool(rel_data["isAcquaintance"])
+                has_rel = bool(rel_data["hasRelationship"])
+                friendship = rel_data["friendship"]
+                romance = rel_data["romance"]
+                rel_bits = rel_data["relBits"]
 
                 sx, sy, on_scr = self._project_world_to_screen(inst, si, active_sim, idx, is_active=False)
                 distance = None
@@ -715,6 +699,8 @@ class GameBridge(object):
                     "onLot": bool(on_lot),
                     "distance": distance,
                     "inChatGroup": bool(in_chat_group),
+                    "isAcquaintance": is_acq,
+                    "hasRelationship": has_rel,
                     "friendship": friendship,
                     "romance": romance,
                     "relBits": rel_bits,
@@ -865,21 +851,133 @@ class GameBridge(object):
             pass
         return None
 
+    def _read_sim_relationship(self, active_info, target_info):
+        """Reads true TS4 acquaintance status and numeric relationship tracks (never fakes 25 for strangers)."""
+        result = {
+            "isAcquaintance": False,
+            "hasRelationship": False,
+            "friendship": None,
+            "romance": None,
+            "relBits": [],
+        }
+        if active_info is None or target_info is None:
+            return result
+        try:
+            a_hh = getattr(active_info, "household_id", 0) or 0
+            t_hh = getattr(target_info, "household_id", 0) or 0
+            same_household = bool(a_hh and t_hh and a_hh == t_hh)
+        except Exception:
+            same_household = False
+
+        rel = None
+        try:
+            if IN_TS4 and hasattr(services, "relationship_service"):
+                rsvc = services.relationship_service()
+                if rsvc is not None and hasattr(rsvc, "find_relationship"):
+                    rel = rsvc.find_relationship(active_info.sim_id, target_info.sim_id)
+        except Exception:
+            rel = None
+        if rel is None:
+            try:
+                rt = getattr(active_info, "relationship_tracker", None)
+                if rt is not None and hasattr(rt, "get_relationship"):
+                    rel = rt.get_relationship(target_info.sim_id)
+            except Exception:
+                rel = None
+
+        has_met = False
+        if same_household:
+            has_met = True
+        if rel is not None and not has_met:
+            try:
+                from relationships.global_relationship_tuning import RelationshipGlobalTuning
+                has_met_bit = getattr(RelationshipGlobalTuning, "HAS_MET_RELATIONSHIP_BIT", None)
+                if has_met_bit is not None and hasattr(rel, "has_bit"):
+                    try:
+                        has_met = bool(rel.has_bit(active_info.sim_id, has_met_bit))
+                    except TypeError:
+                        has_met = bool(rel.has_bit(has_met_bit))
+            except Exception:
+                pass
+        if rel is not None and not has_met:
+            try:
+                known_keys = (
+                    "has_met", "family", "friend", "romantic", "spouse", "engaged",
+                    "significant_other", "acquaintance", "coworker", "roommate",
+                    "neighbor", "despised", "disliked", "enemy", "bff",
+                )
+                bits = []
+                if hasattr(rel, "get_bits"):
+                    try:
+                        bits = list(rel.get_bits(active_info.sim_id))
+                    except TypeError:
+                        bits = list(rel.get_bits())
+                for bit in bits:
+                    bname = getattr(bit, "__name__", str(bit)).lower()
+                    if any(k in bname for k in known_keys):
+                        has_met = True
+                        break
+            except Exception:
+                pass
+
+        if not has_met:
+            return result
+
+        result["isAcquaintance"] = True
+        result["hasRelationship"] = True
+        if rel is not None:
+            try:
+                result["relBits"] = self._get_rel_bits(rel)
+            except Exception:
+                result["relBits"] = []
+            try:
+                tracker = getattr(rel, "relationship_track_tracker", None)
+                if tracker is not None:
+                    for tr in tracker:
+                        tname = getattr(tr, "__name__", type(tr).__name__).lower()
+                        val = int(round(float(tr.get_value())))
+                        if "friendship" in tname:
+                            result["friendship"] = max(-100, min(100, val))
+                        elif "romance" in tname:
+                            result["romance"] = max(-100, min(100, val))
+            except Exception:
+                pass
+        return result
+
+    def _collect_sim_interactions(self, sim_inst):
+        """Collects all active, queued, and transitioning interactions on a Sim instance."""
+        all_ints = []
+        if sim_inst is None:
+            return all_ints
+        try:
+            if hasattr(sim_inst, "si_state"):
+                all_ints.extend(list(sim_inst.si_state))
+        except Exception:
+            pass
+        try:
+            q = getattr(sim_inst, "queue", None)
+            if q is not None:
+                all_ints.extend(list(q))
+                tc = getattr(q, "transition_controller", None)
+                tc_int = getattr(tc, "interaction", None) if tc is not None else None
+                if tc_int is not None and tc_int not in all_ints:
+                    all_ints.append(tc_int)
+        except Exception:
+            pass
+        return all_ints
+
     def _find_active_chat_si(self, sim_inst, other_inst):
         if not IN_TS4 or sim_inst is None or other_inst is None:
             return None
         try:
-            all_ints = []
-            if hasattr(sim_inst, "si_state"):
-                all_ints.extend(list(sim_inst.si_state))
-            if hasattr(sim_inst, "queue"):
-                all_ints.extend(list(sim_inst.queue))
-            for si in all_ints:
-                if getattr(si, "finishing", False):
+            social_words = ("chat", "social", "greet", "intro", "talk")
+            # 1) Search active Sim's si_state, queue, and transition_controller
+            for si in self._collect_sim_interactions(sim_inst):
+                if getattr(si, "is_finishing", False) or getattr(si, "finishing", False):
                     continue
                 sname = getattr(si, "__name__", "").lower()
                 aff_name = getattr(getattr(si, "affordance", None), "__name__", "").lower()
-                is_social = getattr(si, "is_social", False) or ("chat" in sname) or ("chat" in aff_name)
+                is_social = bool(getattr(si, "is_social", False)) or any(w in sname or w in aff_name for w in social_words)
                 if not is_social:
                     continue
                 tgt = getattr(si, "target", None)
@@ -887,6 +985,21 @@ class GameBridge(object):
                     return si
                 sg = getattr(si, "social_group", None)
                 if sg is not None and other_inst in sg:
+                    return si
+            # 2) Also check target Sim's social interactions directed at active Sim
+            for si in self._collect_sim_interactions(other_inst):
+                if getattr(si, "is_finishing", False) or getattr(si, "finishing", False):
+                    continue
+                sname = getattr(si, "__name__", "").lower()
+                aff_name = getattr(getattr(si, "affordance", None), "__name__", "").lower()
+                is_social = bool(getattr(si, "is_social", False)) or any(w in sname or w in aff_name for w in social_words)
+                if not is_social:
+                    continue
+                tgt = getattr(si, "target", None)
+                if tgt == sim_inst:
+                    return si
+                sg = getattr(si, "social_group", None)
+                if sg is not None and sim_inst in sg:
                     return si
         except Exception:
             pass
@@ -985,7 +1098,7 @@ class GameBridge(object):
             return {"ok": True, "valid": list(targets or []), "departed": [], "error": str(exc)}
 
     def _is_conversation_started(self, active_sim, target_inst, si=None):
-        """Returns True only when TS4 confirms both Sims are actively in conversation (not still walking over)."""
+        """Returns True when TS4 confirms both Sims are actively in conversation (not still walking over)."""
         if not IN_TS4 or active_sim is None or target_inst is None:
             return False
         try:
@@ -997,7 +1110,7 @@ class GameBridge(object):
             dist = 99.0
             dy = 0.0
 
-        if dy > 1.8:
+        if dy > 2.2:
             return False
 
         in_same_group = False
@@ -1012,15 +1125,15 @@ class GameBridge(object):
         except Exception:
             in_same_group = False
 
-        cur_si = si if si is not None else self._find_active_chat_si(active_sim, target_inst)
+        # If TS4 already placed both Sims into the same SocialGroup within speaking range, conversation has started!
         if in_same_group and dist <= 5.5:
-            if cur_si is None or not bool(getattr(cur_si, "is_finishing", False)):
-                return True
+            return True
 
+        cur_si = si if (si is not None and not bool(getattr(si, "is_finishing", False))) else self._find_active_chat_si(active_sim, target_inst)
         if cur_si is not None:
             is_running = bool(getattr(cur_si, "running", False)) or ("RUNNING" in str(getattr(cur_si, "pipeline_progress", "")).upper())
             not_finishing = not bool(getattr(cur_si, "is_finishing", False))
-            if is_running and not_finishing and (in_same_group or dist <= 5.5):
+            if is_running and not_finishing and dist <= 5.5:
                 return True
 
         return False
@@ -1263,6 +1376,7 @@ class GameBridge(object):
 
             self._approach_seq += 1
             approach_id = "ap_{}".format(self._approach_seq)
+            now_ts = time.time()
             with self._lock:
                 self._pending_approach = {
                     "id": approach_id,
@@ -1270,7 +1384,10 @@ class GameBridge(object):
                     "targetName": target_meta["name"],
                     "targetGender": target_meta.get("gender"),
                     "si": si,
-                    "createdAt": time.time(),
+                    "createdAt": now_ts,
+                    "lastProgressAt": now_ts,
+                    "lastDist": dist,
+                    "noLiveSince": None,
                     "status": "approaching",
                     "distance": dist,
                     "reasonCode": None,
@@ -1297,7 +1414,7 @@ class GameBridge(object):
                 return
         target_meta = {"id": ap["simId"], "name": ap["targetName"], "gender": ap.get("targetGender")}
 
-        def _fail(reason_code, short_reason, game_reason):
+        def _fail(reason_code, short_reason, game_reason, extra_info=None):
             full_msg = "Не удалось подойти к симу: {}".format(short_reason)
             with self._lock:
                 if self._pending_approach is ap:
@@ -1306,10 +1423,20 @@ class GameBridge(object):
                     ap["reasonText"] = full_msg
                     ap["gameReason"] = game_reason or "unknown"
             self._last_action_debug = {"action": "approach", "status": "failed", "reason": reason_code, "gameReason": game_reason or "unknown"}
-            self.log_diagnostic("approach", "sim_Chat", reason_code, game_reason or "unknown", full_msg, {"approachId": ap["id"], "simId": ap["simId"], "targetName": ap["targetName"], "distance": ap.get("distance")})
+            diag_extra = {"approachId": ap["id"], "simId": ap["simId"], "targetName": ap["targetName"], "distance": ap.get("distance")}
+            if isinstance(extra_info, dict):
+                diag_extra.update(extra_info)
+            self.log_diagnostic("approach", "sim_Chat", reason_code, game_reason or "unknown", full_msg, diag_extra)
             self.show_native_notification("approach_fail_{}".format(ap["id"]), "Не удалось подойти к симу", "{} Реплика сохранена в черновике.".format(short_reason), sim_id=ap["simId"])
 
+        def _confirm_started(note="confirmed"):
+            with self._lock:
+                if self._pending_approach is ap:
+                    ap["status"] = "started"
+            self._last_action_debug = {"action": "approach", "status": "started", "note": note, "distance": ap.get("distance")}
+
         try:
+            now = time.time()
             client = services.client_manager().get_first_client()
             active_sim = client.active_sim if client is not None else None
             if active_sim is None:
@@ -1321,40 +1448,57 @@ class GameBridge(object):
                 _fail("target_left_lot", ru_grammar.sim_left_lot(target_meta), "target_inst is None (left lot)")
                 return
 
+            dist = ap.get("distance")
+            dy = 0.0
             try:
                 p = target_inst.position
                 a = active_sim.position
                 dist = round(math.hypot(float(p.x - a.x), float(p.z - a.z)), 1)
+                dy = abs(float(p.y - a.y))
                 ap["distance"] = dist
             except Exception:
                 pass
 
+            if dist is not None:
+                prev_dist = ap.get("lastDist")
+                if prev_dist is None or dist <= prev_dist - 0.25:
+                    ap["lastDist"] = dist
+                    ap["lastProgressAt"] = now
+
             si = ap.get("si")
             if self._is_conversation_started(active_sim, target_inst, si):
-                with self._lock:
-                    if self._pending_approach is ap:
-                        ap["status"] = "started"
-                self._last_action_debug = {"action": "approach", "status": "started", "distance": ap["distance"]}
+                _confirm_started("social_group_or_running")
                 return
 
-            if si is None:
-                si = self._find_active_chat_si(active_sim, target_inst)
+            live_list = self._collect_sim_interactions(active_sim)
+            alt_si = self._find_active_chat_si(active_sim, target_inst)
+            if alt_si is not None and (si is None or bool(getattr(si, "is_finishing", False)) or si not in live_list):
+                si = alt_si
                 ap["si"] = si
+                ap["noLiveSince"] = None
+                if self._is_conversation_started(active_sim, target_inst, si):
+                    _confirm_started("rebound_chat_si")
+                    return
 
-            # Check if active_sim is currently playing a route failure interaction
+            # Check if active_sim is currently playing a route failure interaction or actively moving
             has_route_fail = False
+            for it in live_list:
+                iname = (getattr(it, "__name__", "") or getattr(getattr(it, "affordance", None), "__name__", "")).lower()
+                if "route_fail" in iname or "routefail" in iname:
+                    has_route_fail = True
+                    break
+
+            is_moving = False
             try:
-                live_list = list(getattr(active_sim, "si_state", [])) + list(getattr(active_sim, "queue", []))
-                for it in live_list:
-                    iname = (getattr(it, "__name__", "") or getattr(getattr(it, "affordance", None), "__name__", "")).lower()
-                    if "route_fail" in iname or "routefail" in iname:
-                        has_route_fail = True
-                        break
+                rc = getattr(active_sim, "routing_component", None)
+                if rc is not None:
+                    is_moving = bool(getattr(rc, "is_moving", False))
             except Exception:
-                live_list = []
+                is_moving = False
 
             fin_type = str(getattr(si, "finishing_type", "")).upper() if si is not None else ""
             prog = str(getattr(si, "pipeline_progress", "")).upper() if si is not None else ""
+            cancel_msg = str(getattr(si, "cancel_reason_msg", "") or "") if si is not None else ""
             user_canceled = (
                 bool(getattr(si, "has_been_user_canceled", False))
                 or bool(getattr(si, "user_canceled", False))
@@ -1370,35 +1514,57 @@ class GameBridge(object):
             in_live = (si in live_list) if si is not None else False
 
             if user_canceled:
-                _fail("user_cancel", "действие отменено.", fin_type or "USER_CANCEL")
+                _fail("user_cancel", "действие отменено.", fin_type or cancel_msg or "USER_CANCEL")
                 return
 
-            if trans_failed:
-                _fail("route_blocked", "сим не может добраться до собеседника.", fin_type or "TRANSITION_FAILURE")
+            if trans_failed or has_route_fail:
+                _fail("route_blocked", "сим не может добраться до собеседника.", (fin_type or ("route_fail_si" if has_route_fail else "TRANSITION_FAILURE")))
                 return
 
             if target_deleted:
                 _fail("target_left_lot", ru_grammar.sim_left_lot(target_meta), fin_type or "TARGET_DELETED")
                 return
 
-            if is_finishing or is_exited or not in_live:
-                alt = self._find_active_chat_si(active_sim, target_inst)
-                if alt is not None and alt is not si and not bool(getattr(alt, "is_finishing", False)):
-                    ap["si"] = alt
-                    return
-                if has_route_fail:
-                    _fail("route_blocked", "сим не может добраться до собеседника.", "route_fail_si (" + (fin_type or prog or "no_fin_type") + ")")
-                    return
-                if time.time() - ap["createdAt"] >= 0.8:
-                    raw_g = fin_type or prog or "unknown"
-                    if "FAILED_TESTS" in fin_type:
-                        _fail("failed_tests", ru_grammar.sim_unavailable(target_meta), raw_g)
-                    elif "DISPLACED" in fin_type or "INCOMPAT" in fin_type or "POSTURE" in fin_type:
-                        _fail("displaced", "действие прервано другим взаимодействием.", raw_g)
-                    elif "CANCEL" in fin_type:
-                        _fail("user_cancel", "действие отменено.", raw_g)
-                    else:
-                        _fail("unknown", "причина неизвестна.", raw_g)
+            if "FAILED_TESTS" in fin_type:
+                _fail("failed_tests", ru_grammar.sim_unavailable(target_meta), fin_type)
+                return
+
+            if "DISPLACED" in fin_type or "INCOMPAT" in fin_type or "POSTURE" in fin_type:
+                _fail("displaced", "действие прервано другим взаимодействием.", fin_type)
+                return
+
+            if "CANCEL" in fin_type:
+                _fail("user_cancel", "действие отменено.", fin_type)
+                return
+
+            # If Sim arrived within speaking range (<= 4.0m, same floor) and initial chat SI finished naturally or transitioned cleanly, confirm conversation started!
+            if (is_finishing or is_exited or not in_live) and (dist is not None and dist <= 4.0 and dy <= 2.0):
+                try:
+                    self.ensure_sims_chatting(ap["simId"], force=False)
+                except Exception:
+                    pass
+                _confirm_started("arrived_within_range")
+                return
+
+            # Still walking or active SI in queue/transition: keep waiting
+            if in_live and not is_finishing and not is_exited:
+                ap["noLiveSince"] = None
+                if now - ap.get("lastProgressAt", ap["createdAt"]) > 15.0 and not is_moving:
+                    _fail("timeout", "сим не смог подойти к собеседнику за отведённое время.", "stalled_timeout dist={}".format(dist))
+                return
+
+            # SI is temporarily missing while far away: do NOT fail immediately if Sim is still moving or recently made progress!
+            if is_moving or (now - ap.get("lastProgressAt", ap["createdAt"]) < 3.5):
+                return
+
+            if ap.get("noLiveSince") is None:
+                ap["noLiveSince"] = now
+                return
+
+            if now - ap["noLiveSince"] >= 2.5:
+                active_names = [getattr(it, "__name__", type(it).__name__) for it in live_list[:6]]
+                raw_g = "fin={} prog={} cancel={} dist={} sis={}".format(fin_type or "none", prog or "none", cancel_msg or "none", dist, active_names)
+                _fail("interrupted", "сим остановился, не дойдя до собеседника (возможно, путь перекрыт или действие прервано).", raw_g, {"activeSIs": active_names})
         except Exception as exc:
             self._last_action_debug = {"action": "approach_poll_err", "error": str(exc)}
             self.log_diagnostic("approach", "sim_Chat", "poll_exception", str(exc), "Ошибка отслеживания подхода")
@@ -2140,6 +2306,221 @@ class GameBridge(object):
         except Exception as exc:
             return {"ok": False, "error": "Ошибка бюджета: {}".format(exc)}
 
+    def transfer_household_funds(self, target_sim_id, amount, transfer_key="", game_time=""):
+        """Idempotent, real TS4 household-to-household funds transfer restricted to real acquaintances, with in-game recipient reaction."""
+        import uuid
+        with self._bank_lock:
+            tkey = str(transfer_key or "").strip()
+            if tkey and (tkey in self._processed_transfer_keys or self.store.has_processed_transfer(tkey)):
+                cur_funds = int(self._cached_snapshot.get("activeSim", {}).get("funds", 0))
+                return {"ok": True, "duplicate": True, "funds": cur_funds}
+
+            try:
+                amt = int(amount or 0)
+            except Exception:
+                amt = 0
+            if amt < 1:
+                return {"ok": False, "error": "Укажите сумму больше §0."}
+
+            sid = str(target_sim_id or "").strip()
+            if not sid:
+                return {"ok": False, "error": "Выберите знакомого сима для перевода."}
+
+            if not IN_TS4:
+                contact = self._find_contact_dict(sid)
+                if not contact or not contact.get("isAcquaintance"):
+                    return {"ok": False, "error": "Переводы доступны только знакомым симам."}
+                cur = int(self._cached_snapshot.get("activeSim", {}).get("funds", 0))
+                if cur < amt:
+                    return {"ok": False, "error": "Недостаточно средств в бюджете семьи (§{}).".format(cur)}
+                new_funds = cur - amt
+                self._cached_snapshot["activeSim"]["funds"] = new_funds
+                if tkey:
+                    self._processed_transfer_keys.add(tkey)
+                active_meta = self._cached_snapshot.get("activeSim") or {}
+                reaction = ru_grammar.pick(
+                    active_meta,
+                    "Ого, спасибо огромное за §{}! Очень выручил!".format(amt),
+                    "Ого, спасибо огромное за §{}! Очень выручила!".format(amt),
+                    "Ого, спасибо огромное за перевод §{}!".format(amt),
+                )
+                return {
+                    "ok": True,
+                    "duplicate": False,
+                    "funds": new_funds,
+                    "recipientId": sid,
+                    "recipientName": contact.get("name", "Сим"),
+                    "recipientGender": contact.get("gender"),
+                    "recipientOnLot": bool(contact.get("onLot")),
+                    "reaction": reaction,
+                }
+
+            try:
+                from protocolbuffers import Consts_pb2
+                client = services.client_manager().get_first_client()
+                if client is None or client.active_sim_info is None:
+                    return {"ok": False, "error": "Нет активной семьи."}
+                active_info = client.active_sim_info
+                hh = active_info.household
+                if hh is None:
+                    return {"ok": False, "error": "Бюджет семьи недоступен."}
+
+                if not sid.isdigit():
+                    return {"ok": False, "error": "Некорректный получатель перевода."}
+                other_info = services.sim_info_manager().get(int(sid))
+                if other_info is None:
+                    return {"ok": False, "error": "Персонаж не найден в сохранении."}
+                if other_info.sim_id == active_info.sim_id:
+                    return {"ok": False, "error": "Нельзя перевести деньги самому себе."}
+                if other_info.household is not None and other_info.household.id == hh.id:
+                    return {"ok": False, "error": "У этого сима общий бюджет с вашей семьёй."}
+
+                rel_data = self._read_sim_relationship(active_info, other_info)
+                if not rel_data.get("isAcquaintance"):
+                    return {"ok": False, "error": "Переводы доступны только знакомым симам."}
+
+                cur_funds = int(hh.funds.money)
+                if cur_funds < amt:
+                    return {"ok": False, "error": "Недостаточно средств в бюджете семьи (§{}).".format(cur_funds)}
+
+                reason = getattr(Consts_pb2, "FUNDS_INTERACTION_COST", 0)
+                ok = hh.funds.try_remove(amt, reason, active_info)
+                if not ok:
+                    return {"ok": False, "error": "Игра не позволила списать средства."}
+
+                if tkey:
+                    self._processed_transfer_keys.add(tkey)
+
+                if other_info.household is not None:
+                    try:
+                        reward_reason = getattr(Consts_pb2, "FUNDS_INTERACTION_REWARD", 0)
+                        other_info.household.funds.add(amt, reward_reason, other_info)
+                    except Exception:
+                        pass
+
+                rel_boost = 3 if amt < 500 else (5 if amt < 2000 else 8)
+                try:
+                    self.apply_relationship_delta(sid, rel_boost, 0)
+                    self.apply_emotion_buff(sid, "happy")
+                except Exception:
+                    pass
+
+                rec_name = "{} {}".format(getattr(other_info, "first_name", ""), getattr(other_info, "last_name", "")).strip() or "Сим"
+                rec_gender = "female" if getattr(other_info, "is_female", False) else "male"
+                rec_meta = {"id": sid, "name": rec_name, "firstName": getattr(other_info, "first_name", rec_name), "gender": rec_gender}
+                active_gender = "female" if getattr(active_info, "is_female", False) else "male"
+                reaction = ru_grammar.pick(
+                    active_gender,
+                    "Ого, спасибо огромное за перевод §{}! Очень выручил!".format(amt),
+                    "Ого, спасибо огромное за перевод §{}! Очень выручила!".format(amt),
+                    "Ого, спасибо огромное за перевод §{}!".format(amt),
+                )
+
+                notif_title = ru_grammar.pick(
+                    rec_meta,
+                    "{} получил перевод".format(rec_meta["firstName"]),
+                    "{} получила перевод".format(rec_meta["firstName"]),
+                    "Перевод доставлен · {}".format(rec_meta["firstName"]),
+                )
+                self.show_native_notification(
+                    "bank_tx_" + (tkey or uuid.uuid4().hex[:8]),
+                    notif_title,
+                    "§{} зачислены. «{}» (+{} дружбы)".format(amt, reaction, rel_boost),
+                    sim_id=sid,
+                )
+
+                rec_inst = self._find_sim_instance(sid)
+                rec_on_lot = rec_inst is not None
+                if rec_on_lot:
+                    try:
+                        self.store.push_event("autonomous_bubble", {
+                            "bubble": {
+                                "id": "b-bank-" + uuid.uuid4().hex[:6],
+                                "simId": sid,
+                                "simName": rec_name,
+                                "text": reaction,
+                                "emotion": "happy",
+                                "friendshipDelta": rel_boost,
+                                "createdAt": time.time(),
+                            }
+                        })
+                        self.execute_sim_action(sid, "compliment")
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        tid = "dm_" + sid
+                        now_ts = int(time.time())
+                        with self.store.lock:
+                            th = self.store.data["threads"].get(tid)
+                            if not th:
+                                th = {
+                                    "id": tid,
+                                    "title": rec_name,
+                                    "isGroup": False,
+                                    "participants": [{"id": sid, "name": rec_name, "firstName": rec_meta["firstName"], "gender": rec_gender, "accent": self._sim_accent(sid)}],
+                                    "unread": 0,
+                                    "messages": [],
+                                }
+                                self.store.data["threads"][tid] = th
+                            th["messages"].append({
+                                "id": "m-bank-" + uuid.uuid4().hex[:8],
+                                "senderId": sid,
+                                "senderName": rec_name,
+                                "text": reaction,
+                                "timeLabel": game_time or "Сейчас",
+                                "ts": now_ts,
+                                "status": "received",
+                                "friendshipDelta": rel_boost,
+                            })
+                            th["unread"] = int(th.get("unread", 0)) + 1
+                            self.store.save()
+                        self.store.push_event("autonomous_sms", {
+                            "threadId": tid,
+                            "senderName": rec_name,
+                            "text": reaction,
+                        })
+                    except Exception:
+                        pass
+
+                new_funds = int(hh.funds.money)
+                self.refresh_snapshot()
+                return {
+                    "ok": True,
+                    "duplicate": False,
+                    "funds": new_funds,
+                    "recipientId": sid,
+                    "recipientName": rec_name,
+                    "recipientGender": rec_gender,
+                    "recipientOnLot": rec_on_lot,
+                    "reaction": reaction,
+                    "friendshipDelta": rel_boost,
+                }
+            except Exception as exc:
+                self.log_diagnostic("bank", "transfer", "exception", str(exc), "Ошибка перевода средств", {"simId": sid, "amount": amt})
+                return {"ok": False, "error": "Ошибка перевода: {}".format(exc)}
+
+    def focus_camera_on_sim(self, sim_id=None):
+        """Focuses the live TS4 3D camera smoothly onto a specific Sim (or the active Sim)."""
+        if not IN_TS4:
+            return {"ok": True, "demo": True, "focused": str(sim_id or "active")}
+        try:
+            import camera
+            client = services.client_manager().get_first_client()
+            if client is None:
+                return {"ok": False, "error": "Нет активного клиента игры."}
+            target_inst = None
+            if sim_id and str(sim_id) != "active":
+                target_inst = self._find_sim_instance(sim_id)
+            if target_inst is None:
+                target_inst = client.active_sim
+            if target_inst is None:
+                return {"ok": False, "error": "Сим не найден на участке."}
+            camera.focus_on_sim(target_inst, follow=False)
+            return {"ok": True, "focused": str(getattr(target_inst, "sim_id", "")), "name": getattr(target_inst, "first_name", "")}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def on_sim_menu_triggered(self, target_sim):
         try:
             snap = self.refresh_snapshot()
@@ -2154,6 +2535,7 @@ class GameBridge(object):
                 name = "{} {}".format(getattr(si, "first_name", "Сим"), getattr(si, "last_name", "")).strip()
                 client = services.client_manager().get_first_client() if IN_TS4 else None
                 active_sim = client.active_sim if client is not None else None
+                active_info = client.active_sim_info if client is not None else None
                 sx, sy, on_scr = self._project_world_to_screen(target_sim, si, active_sim, 0, is_active=False)
                 dist = None
                 if active_sim is not None and hasattr(target_sim, "position"):
@@ -2163,6 +2545,7 @@ class GameBridge(object):
                         dist = round(math.hypot(float(p.x - a.x), float(p.z - a.z)), 1)
                     except Exception:
                         dist = None
+                rel_data = self._read_sim_relationship(active_info, si)
                 fb_gender = "female" if getattr(si, "is_female", False) else ("male" if hasattr(si, "is_female") else None)
                 found = {
                     "id": sid or "target_sim",
@@ -2172,8 +2555,11 @@ class GameBridge(object):
                     "mood": "Обычное",
                     "onLot": True,
                     "distance": dist,
-                    "friendship": 40,
-                    "romance": 0,
+                    "isAcquaintance": rel_data["isAcquaintance"],
+                    "hasRelationship": rel_data["hasRelationship"],
+                    "friendship": rel_data["friendship"],
+                    "romance": rel_data["romance"],
+                    "relBits": rel_data["relBits"],
                     "traits": ["Персонаж"],
                     "bio": "Персонаж на участке.",
                     "accent": self._sim_accent(sid),

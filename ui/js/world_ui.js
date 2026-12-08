@@ -35,13 +35,15 @@ window.SimPulseWorldUI = (function () {
 
     const liveSim = (app.state.game.contacts || []).find(c => c.id === sim.id) || sim;
     const distLabel = (typeof liveSim.distance === 'number') ? `${liveSim.distance.toFixed(1)} м` : '';
+    const relLabel = liveSim.isAcquaintance ? '' : 'Незнакомец';
+    const subMeta = [relLabel, distLabel].filter(Boolean).join(' · ');
 
     return `
       <div class="sim-radial-stage" style="left:${xPct}%;top:${yPct}%;">
         <div class="sim-radial-hub hit-target">
           <div class="avatar" style="width:48px;height:48px;">${I.avatarSvg(sim.name, sim.accent, sim.id)}</div>
           <div class="sim-radial-name">${esc(sim.firstName || sim.name)}</div>
-          ${distLabel ? `<div style="font-size:9px;color:rgba(190,220,255,0.8);line-height:1;">${esc(distLabel)}</div>` : ''}
+          ${subMeta ? `<div style="font-size:9px;color:rgba(190,220,255,0.8);line-height:1;">${esc(subMeta)}</div>` : ''}
           <button class="sim-radial-close hit-target" data-act="sim-menu-close" title="Закрыть">✕</button>
         </div>
         <button class="sim-petal primary hit-target" style="left:50%;top:11%;" data-act="sim-act-say">💬 Поговорить</button>
@@ -205,9 +207,20 @@ window.SimPulseWorldUI = (function () {
     const pm = app.ui.profileModal;
     if (!pm) return '';
     const sim = pm.sim || app.state.game.activeSim;
+    const activeSim = app.state.game.activeSim || {};
+    const isActiveProfile = String(sim.id || '') === String(activeSim.id || '');
     const tab = pm.tab || 'thoughts';
     const contacts = app.state.game.contacts || [];
     const diary = app.state.diary || [];
+
+    const matchesSelectedSim = (itemSimId, itemSimName) => {
+      if (isActiveProfile) return true;
+      const sid = String(sim.id || '');
+      const sname = String(sim.name || '').trim().toLowerCase();
+      if (itemSimId && sid && String(itemSimId) === sid) return true;
+      if (itemSimName && sname && String(itemSimName).trim().toLowerCase() === sname) return true;
+      return false;
+    };
 
     let bodyHtml = '';
     let bottomSheetHtml = '';
@@ -276,6 +289,13 @@ window.SimPulseWorldUI = (function () {
             <div style="color:var(--text-dim);">${esc(th.detail)}</div>
           </div>`;
       } else {
+        const simPromises = (app.state.promises || []).filter(p => p.status === 'pending' && matchesSelectedSim(p.simId, p.simName));
+        const simMemPhotos = (app.state.photos || []).filter(p => {
+          if (!p.inMemory) return false;
+          if (isActiveProfile) return true;
+          const parts = (p.participants || []).map(x => String(x || '').toLowerCase());
+          return parts.includes(String(sim.name || '').toLowerCase());
+        });
         bodyHtml = `
           <div class="card" style="display:flex;justify-content:space-between;align-items:center;">
             <div>
@@ -294,11 +314,11 @@ window.SimPulseWorldUI = (function () {
               </div>
               <div style="font-size:11.5px;color:var(--text-dim);margin-top:4px;">${esc(th.preview)}</div>
             </div>`).join('')}
-          ${(app.state.promises || []).filter(p => p.status === 'pending').length ? `
+          ${simPromises.length ? `
             <div class="card">
-              <div style="font-weight:700;margin-bottom:6px;">📅 Активные обещания и планы</div>
+              <div style="font-weight:700;margin-bottom:6px;">${isActiveProfile ? '📅 Активные обещания и планы' : `📅 Обещания и планы · ${esc(sim.firstName || sim.name)}`}</div>
               <div style="display:flex;flex-direction:column;gap:6px;">
-                ${(app.state.promises || []).filter(p => p.status === 'pending').slice(0, 4).map(pr => `
+                ${simPromises.slice(0, 6).map(pr => `
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px;">
                     <div style="min-width:0;flex:1;"><b>${esc(pr.simName)}:</b> ${esc(pr.title)}</div>
                     <div style="display:flex;gap:4px;">
@@ -307,39 +327,44 @@ window.SimPulseWorldUI = (function () {
                     </div>
                   </div>`).join('')}
               </div>
-            </div>` : ''}
-          ${(app.state.rumors || []).length ? `
-            <div class="card">
-              <div style="font-weight:700;margin-bottom:5px;">🗣 Слухи и репутация района</div>
-              <div style="display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--text-dim);">
-                ${(app.state.rumors || []).slice(0, 3).map(r => `<div>• ${esc(r.summary)} <span style="opacity:0.6;">(${esc(r.time)})</span></div>`).join('')}
-              </div>
-            </div>` : ''}
-          ${(app.state.photos || []).some(p => p.inMemory) ? `
+            </div>` : (!isActiveProfile ? `
+            <div class="card" style="font-size:11.5px;color:var(--text-dim);">
+              <b>📅 Обещания и планы · ${esc(sim.firstName || sim.name)}</b>
+              <div style="margin-top:4px;">Активных обещаний с этим симом пока нет.</div>
+            </div>` : '')}
+          ${simMemPhotos.length ? `
             <div class="card card-click" data-act="profile-open-photo-mem">
               <div style="display:flex;justify-content:space-between;"><b>🖼 Фото в памяти</b><span class="live-pill">Открыть</span></div>
               <div style="font-size:11.5px;color:var(--text-dim);margin-top:3px;">Перейти к сохранённому снимку из галереи.</div>
             </div>` : ''}`;
       }
     } else if (tab === 'links') {
-      // Interactive node map around active/selected Sim
-      const activeSim = app.state.game.activeSim;
+      // Interactive node map around active Sim — ONLY real TS4 acquaintances (never strangers / never fake 25!)
+      const knownContacts = contacts
+        .filter(c => c.isAcquaintance === true || c.hasRelationship === true)
+        .slice()
+        .sort((a, b) => (Math.abs(b.friendship || 0) + Math.abs(b.romance || 0)) - (Math.abs(a.friendship || 0) + Math.abs(a.romance || 0)));
+      const shownLinks = knownContacts.slice(0, 6);
       const positions = [
         { x: 24, y: 26 }, { x: 76, y: 28 }, { x: 22, y: 70 }, { x: 78, y: 70 }, { x: 50, y: 18 }, { x: 50, y: 82 }
       ];
       bodyHtml = `
-        <div style="font-size:11.5px;color:var(--text-dim);">Нажмите на портрет персонажа, чтобы открыть карточку пары и перейти в общий дневник.</div>
+        <div style="font-size:11.5px;color:var(--text-dim);">${shownLinks.length ? 'Показаны только реальные знакомства из The Sims 4. Нажмите на портрет, чтобы открыть карточку пары.' : 'В The Sims 4 пока нет установленных знакомств — познакомьтесь с симом, чтобы связь появилась на карте.'}</div>
         <div class="profile-rel-map">
           <svg style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">
-            ${contacts.slice(0, 6).map((c, i) => {
+            ${shownLinks.map((c, i) => {
               const p = positions[i];
-              const isRom = (c.romance || 0) >= 15;
-              const isNeg = (c.friendship || 0) < 0;
+              const hasFr = (typeof c.friendship === 'number');
+              const hasRom = (typeof c.romance === 'number');
+              const fr = hasFr ? c.friendship : 0;
+              const rom = hasRom ? c.romance : 0;
+              const isRom = hasRom && rom >= 15;
+              const isNeg = hasFr && fr < 0;
               const stroke = isRom ? 'rgba(244,114,182,0.75)' : (isNeg ? 'rgba(255,92,114,0.75)' : 'rgba(61,220,151,0.62)');
-              const sw = Math.max(1.8, Math.min(4.8, 1.5 + Math.abs(c.friendship || 20) / 28));
+              const sw = Math.max(1.8, Math.min(4.8, 1.5 + Math.abs(fr) / 28));
               const mx = (50 + p.x) / 2;
               const my = (50 + p.y) / 2;
-              const statusLbl = (c.relBits && c.relBits[0]) || (isRom ? 'Романтика' : ((c.friendship || 0) >= 60 ? 'Близкие' : 'Знакомые'));
+              const statusLbl = (c.relBits && c.relBits[0]) || (isRom ? 'Романтика' : (hasFr && fr >= 60 ? 'Близкие' : (hasFr && fr < 0 ? 'Неприязнь' : 'Знакомые')));
               return `
                 <line x1="50%" y1="50%" x2="${p.x}%" y2="${p.y}%" stroke="${stroke}" stroke-width="${sw.toFixed(1)}" stroke-linecap="round"/>
                 <text x="${mx}%" y="${my}%" fill="rgba(235,245,255,0.85)" font-size="9.5" text-anchor="middle" dy="-4">${esc(statusLbl)}</text>`;
@@ -349,27 +374,30 @@ window.SimPulseWorldUI = (function () {
             <div class="avatar lg" style="border:2px solid #5b9bff;">${I.avatarSvg(activeSim.name, activeSim.accent, activeSim.id)}</div>
             <div class="rel-node-label">${esc(activeSim.firstName || activeSim.name)}</div>
           </div>
-          ${contacts.slice(0, 6).map((c, i) => {
+          ${shownLinks.map((c, i) => {
             const p = positions[i];
             const isSel = pm.selectedLinkSimId === c.id;
+            const scoreSuffix = (typeof c.friendship === 'number') ? ` · ${c.friendship}` : '';
             return `
               <div class="rel-node" style="left:${p.x}%;top:${p.y}%;" data-act="profile-link-select" data-sim="${esc(c.id)}">
                 <div class="avatar" style="width:46px;height:46px;border:${isSel ? '2.5px solid #3ddc97' : '1.5px solid rgba(255,255,255,0.35)'};">${I.avatarSvg(c.name, c.accent, c.id)}</div>
-                <div class="rel-node-label">${esc(c.firstName || c.name)} · ${c.friendship}</div>
+                <div class="rel-node-label">${esc(c.firstName || c.name)}${scoreSuffix}</div>
               </div>`;
           }).join('')}
         </div>`;
 
       if (pm.selectedLinkSimId) {
-        const pairSim = contacts.find(c => c.id === pm.selectedLinkSimId) || contacts[0];
+        const pairSim = knownContacts.find(c => c.id === pm.selectedLinkSimId) || null;
         if (pairSim) {
           const pairEntries = diary.filter(d => (d.simIds || []).includes(pairSim.id) || (d.simNames || []).includes(pairSim.name));
           const mem = (pm.pairMemory && pm.pairMemory.simId === pairSim.id) ? pm.pairMemory : null;
           const summaryText = (mem && mem.relationshipSummary)
             ? mem.relationshipSummary
-            : 'Нажмите «↻ Обновить память пары», чтобы AI собрал историю отношений, поворотные моменты и факты из дневника.';
+            : 'Нажмите «↻ Память AI», чтобы собрать историю отношений, поворотные моменты и факты из дневника.';
           const tps = (mem && mem.turningPoints) || [];
           const facts = (mem && mem.facts) || [];
+          const frDisplay = (typeof pairSim.friendship === 'number') ? `${pairSim.friendship} / 100` : 'Нет данных';
+          const romDisplay = (typeof pairSim.romance === 'number') ? `${pairSim.romance} / 100` : 'Нет данных';
 
           bottomSheetHtml = `
             <div class="profile-bottom-sheet">
@@ -391,17 +419,17 @@ window.SimPulseWorldUI = (function () {
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
                 <div class="card">
                   <div style="font-size:10.5px;color:var(--text-dim);">Дружба</div>
-                  <div style="font-weight:700;color:#3ddc97;">${pairSim.friendship || 0} / 100</div>
+                  <div style="font-weight:700;color:#3ddc97;">${frDisplay}</div>
                 </div>
                 <div class="card">
                   <div style="font-size:10.5px;color:var(--text-dim);">Романтика</div>
-                  <div style="font-weight:700;color:#f472b6;">${pairSim.romance || 0} / 100</div>
+                  <div style="font-weight:700;color:#f472b6;">${romDisplay}</div>
                 </div>
               </div>
               <div class="card" style="font-size:11.5px;color:var(--text-dim);margin-bottom:8px;line-height:1.42;">
                 <b style="color:#fff;">История пары:</b> ${esc(summaryText)}
                 ${(mem && mem.goal) ? `<div style="margin-top:5px;"><b style="color:#ffd39b;">🎯 Цель сима:</b> ${esc(mem.goal)}</div>` : ''}
-                ${(mem && mem.secret) ? `<div style="margin-top:4px;"><b style="color:#f472b6;">🔐 Секрет:</b> ${((pairSim.friendship || 0) >= 60 || (pairSim.romance || 0) >= 40 || mem.secretRevealed) ? esc(mem.secret) : 'Скрыт (откроется при дружбе ≥ 60 или романтике ≥ 40)'}</div>` : ''}
+                ${(mem && mem.secret) ? `<div style="margin-top:4px;"><b style="color:#f472b6;">🔐 Секрет:</b> ${((typeof pairSim.friendship === 'number' && pairSim.friendship >= 60) || (typeof pairSim.romance === 'number' && pairSim.romance >= 40) || mem.secretRevealed) ? esc(mem.secret) : 'Скрыт (откроется при дружбе ≥ 60 или романтике ≥ 40)'}</div>` : ''}
                 ${tps.length ? `<div style="margin-top:6px;display:flex;flex-direction:column;gap:3px;">${tps.map(tp => `<div>✦ <b style="color:#cfe3ff;">${esc(tp.title)}</b> — ${esc(tp.detail)}</div>`).join('')}</div>` : ''}
               </div>
               <div class="card" style="margin-bottom:8px;">
@@ -421,12 +449,15 @@ window.SimPulseWorldUI = (function () {
     } else if (tab === 'diary') {
       const filter = pm.diaryFilter || 'all';
       const sortAsc = !!pm.diarySortAsc;
-      const pairSimId = pm.diaryPairSimId || null;
+      const pairSimId = pm.diaryPairSimId || (!isActiveProfile ? sim.id : null);
 
       let entries = diary.slice();
       if (pairSimId) {
-        const ps = contacts.find(c => c.id === pairSimId);
-        entries = entries.filter(d => (d.simIds || []).includes(pairSimId) || (ps && (d.simNames || []).includes(ps.name)));
+        const ps = contacts.find(c => String(c.id) === String(pairSimId)) || (!isActiveProfile ? sim : null);
+        entries = entries.filter(d =>
+          (d.simIds || []).map(String).includes(String(pairSimId)) ||
+          (ps && (d.simNames || []).includes(ps.name))
+        );
       }
       if (filter !== 'all') {
         entries = entries.filter(d => d.source === filter);
@@ -450,7 +481,7 @@ window.SimPulseWorldUI = (function () {
       } else {
         bodyHtml = `
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-            ${pairSimId ? `<button class="btn btn-sm btn-primary" data-act="profile-back-to-link">← К выбранной связи</button>` : '<span class="live-pill">Общий дневник</span>'}
+            ${pm.diaryPairSimId ? `<button class="btn btn-sm btn-primary" data-act="profile-back-to-link">← К выбранной связи</button>` : `<span class="live-pill">${isActiveProfile ? 'Общий дневник' : `Личная история · ${esc(sim.firstName || sim.name)}`}</span>`}
             <div style="display:flex;gap:5px;">
               <button class="btn btn-sm ${filter==='all'?'btn-primary':''}" data-act="diary-filter" data-val="all">Все</button>
               <button class="btn btn-sm ${filter==='phone'?'btn-primary':''}" data-act="diary-filter" data-val="phone">Телефон</button>
@@ -531,6 +562,7 @@ window.SimPulseWorldUI = (function () {
           { id: 'lot', title: 'Заметки участка (' + (app.state.game.lot.name || '') + ')', text: notes.lot },
           { id: 'household', title: 'Сводка семьи', text: notes.household },
         ];
+        const rumors = app.state.rumors || [];
         bodyHtml = scopes.map(sc => `
           <div class="card">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;">
@@ -538,7 +570,14 @@ window.SimPulseWorldUI = (function () {
               <button class="btn btn-sm" data-act="note-edit" data-scope="${sc.id}">Изменить</button>
             </div>
             <div style="font-size:12px;color:var(--text-dim);line-height:1.45;">${esc(sc.text || '')}</div>
-          </div>`).join('');
+          </div>`).join('') + `
+          <div class="card">
+            <div style="font-weight:700;margin-bottom:6px;">🗣 Слухи и репутация района</div>
+            ${rumors.length ? `
+              <div style="display:flex;flex-direction:column;gap:5px;font-size:11.5px;color:var(--text-dim);">
+                ${rumors.slice(0, 8).map(r => `<div>• ${esc(r.summary)} <span style="opacity:0.6;">(${esc(r.time || '')})</span></div>`).join('')}
+              </div>` : '<div style="font-size:11.5px;color:var(--text-dim);">Свежих слухов в районе пока нет.</div>'}
+          </div>`;
       }
     }
 
@@ -785,6 +824,110 @@ window.SimPulseWorldUI = (function () {
       </div>`;
   }
 
+  // ==================== FULLSCREEN INTERACTIVE CAMERA VIEWFINDER ====================
+  function computeViewfinderFrame(app) {
+    const mode = app.ui.cameraMode || 'photo';
+    const zoomStr = app.ui.cameraZoom || '1x';
+    const zoom = zoomStr === '2x' ? 2.0 : (zoomStr === '1.5x' ? 1.5 : 1.0);
+    const vw = Math.max(640, window.innerWidth || 1280);
+    const vh = Math.max(400, window.innerHeight || 720);
+    // Safe play area between top HUD (~74px) and bottom TS4 HUD (~130px)
+    const maxW = vw * 0.72;
+    const maxH = vh * 0.66;
+    const targetAspect = mode === 'portrait' ? (3 / 4) : (mode === 'square' ? 1.0 : (16 / 9));
+
+    let fw = maxW;
+    let fh = fw / targetAspect;
+    if (fh > maxH) {
+      fh = maxH;
+      fw = fh * targetAspect;
+    }
+    fw = Math.max(220, fw / zoom);
+    fh = Math.max(180, fh / zoom);
+
+    const left = Math.round((vw - fw) / 2);
+    const top = Math.round((vh - fh) / 2) - 10;
+    const clampedTop = Math.max(76, Math.min(vh - fh - 110, top));
+    return {
+      left,
+      top: clampedTop,
+      width: Math.round(fw),
+      height: Math.round(fh),
+      rx: Math.max(0, Math.min(0.95, left / vw)),
+      ry: Math.max(0, Math.min(0.95, clampedTop / vh)),
+      rw: Math.max(0.05, Math.min(1.0, fw / vw)),
+      rh: Math.max(0.05, Math.min(1.0, fh / vh)),
+    };
+  }
+
+  function renderCameraViewfinder(app) {
+    if (!app.ui.cameraViewfinder) return '';
+    const mode = app.ui.cameraMode || 'photo';
+    const zoom = app.ui.cameraZoom || '1x';
+    const timerSec = app.ui.cameraTimer || 0;
+    const countdown = app.ui.cameraCountdown || 0;
+    const busy = !!app.ui.cameraCapturing;
+    const flash = !!app.ui.cameraFlash;
+    const frame = computeViewfinderFrame(app);
+    const activeSim = app.state.game.activeSim || {};
+    const onLotSims = (app.state.game.contacts || []).filter(c => c.onLot).slice(0, 5);
+    const photos = app.state.photos || [];
+    const lastPhoto = photos[0] || null;
+    const modes = [
+      { id: 'photo', label: '16:9 Фото' },
+      { id: 'portrait', label: '3:4 Портрет' },
+      { id: 'square', label: '1:1 Квадрат' },
+      { id: 'selfie', label: 'Селфи' },
+    ];
+    const brColor = flash ? '#ffffff' : 'rgba(255, 255, 255, 0.92)';
+    const arm = 28;
+    const thk = 4;
+
+    return `
+      <!-- 4 corner L-brackets (each arm is a tiny hit-target so SetWindowRgn renders them while the entire frame interior stays 100% click-through to TS4!) -->
+      <div class="vf-bracket hit-target" style="left:${frame.left}px;top:${frame.top}px;width:${arm}px;height:${thk}px;background:${brColor};"></div>
+      <div class="vf-bracket hit-target" style="left:${frame.left}px;top:${frame.top}px;width:${thk}px;height:${arm}px;background:${brColor};"></div>
+
+      <div class="vf-bracket hit-target" style="left:${frame.left + frame.width - arm}px;top:${frame.top}px;width:${arm}px;height:${thk}px;background:${brColor};"></div>
+      <div class="vf-bracket hit-target" style="left:${frame.left + frame.width - thk}px;top:${frame.top}px;width:${thk}px;height:${arm}px;background:${brColor};"></div>
+
+      <div class="vf-bracket hit-target" style="left:${frame.left}px;top:${frame.top + frame.height - thk}px;width:${arm}px;height:${thk}px;background:${brColor};"></div>
+      <div class="vf-bracket hit-target" style="left:${frame.left}px;top:${frame.top + frame.height - arm}px;width:${thk}px;height:${arm}px;background:${brColor};"></div>
+
+      <div class="vf-bracket hit-target" style="left:${frame.left + frame.width - arm}px;top:${frame.top + frame.height - thk}px;width:${arm}px;height:${thk}px;background:${brColor};"></div>
+      <div class="vf-bracket hit-target" style="left:${frame.left + frame.width - thk}px;top:${frame.top + frame.height - arm}px;width:${thk}px;height:${arm}px;background:${brColor};"></div>
+
+      <!-- Top compact HUD bar -->
+      <div class="vf-top-bar hit-target">
+        <span class="live-pill">● Видоискатель</span>
+        <span style="font-size:11px;color:rgba(225,238,255,0.88);">Вращайте камеру в игре (ПКМ / WASD / Колесо)</span>
+        <div class="vf-divider"></div>
+        <span style="font-size:10.5px;color:var(--text-dim);">Навести:</span>
+        <button class="btn btn-sm" data-act="cam-focus-sim" data-sim="active">${esc(activeSim.firstName || 'Мой сим')}</button>
+        ${onLotSims.map(c => `<button class="btn btn-sm" data-act="cam-focus-sim" data-sim="${esc(c.id)}">${esc(c.firstName || c.name)}</button>`).join('')}
+        <button class="btn btn-sm" data-act="cam-toggle-tab" title="Переключить свободную камеру The Sims 4 (Tab)">🎥 Tab-камера</button>
+        ${countdown > 0 ? `<span class="live-pill" style="background:rgba(239,68,68,0.35);border-color:#ff6b7a;color:#fff;">⏱ ${countdown}</span>` : ''}
+        <button class="icon-btn" data-act="cam-exit" title="Выйти из режима съёмки (Esc)">${I.NAV.close}</button>
+      </div>
+
+      <!-- Bottom compact shutter & framing bar -->
+      <div class="vf-bottom-bar hit-target">
+        <div style="display:flex;gap:4px;">
+          ${modes.map(m => `<button class="btn btn-sm ${mode === m.id ? 'btn-primary' : ''}" data-act="cam-mode" data-val="${m.id}">${m.label}</button>`).join('')}
+        </div>
+        <div class="vf-divider"></div>
+        <div style="display:flex;gap:4px;">
+          ${['1x', '1.5x', '2x'].map(z => `<button class="btn btn-sm ${zoom === z ? 'btn-primary' : ''}" data-act="cam-zoom" data-val="${z}">${z}</button>`).join('')}
+        </div>
+        <button class="btn btn-sm ${timerSec ? 'btn-primary' : ''}" data-act="cam-cycle-timer" title="Таймер спуска">${timerSec ? '⏱ ' + timerSec + 'с' : '⏱ 0с'}</button>
+        <button class="shutter-btn vf-shutter" data-act="cam-shutter" ${busy ? 'disabled' : ''} title="Снять кадр в галерею"></button>
+        <button class="btn btn-sm" data-act="cam-open-gallery" style="display:flex;align-items:center;gap:6px;" title="Открыть галерею">
+          ${lastPhoto ? `<span style="width:24px;height:18px;border-radius:4px;overflow:hidden;display:inline-block;">${I.photoCanvasSvg(lastPhoto)}</span>` : '🖼'}
+          <span>Галерея (${photos.length})</span>
+        </button>
+      </div>`;
+  }
+
   return {
     renderSimMenu,
     renderSayModal,
@@ -794,5 +937,7 @@ window.SimPulseWorldUI = (function () {
     renderApproachBanner,
     renderProfileModal,
     renderModSettingsPanel,
+    computeViewfinderFrame,
+    renderCameraViewfinder,
   };
 })();

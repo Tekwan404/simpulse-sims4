@@ -243,7 +243,7 @@ window.SimPulsePhoneApps = (function () {
         ${header(esc(th.title), {
           sub: th.isGroup ? `Группа · ${th.participants.length} уч.` : 'В сети · Нажмите портрет для памяти',
           avatarHtml: `<div class="avatar sm" style="cursor:pointer;" data-act="open-profile-sim" data-sim="${esc(p0.id)}" title="Открыть профиль и память">${I.avatarSvg(th.title, p0.accent, th.isGroup ? null : p0.id)}</div>`,
-          extraHtml: !th.isGroup ? `<button class="icon-btn" data-act="open-sheet" data-sheet="gift" title="Подарок / перевод (Демо)">🎁</button>` : ''
+          extraHtml: (!th.isGroup && p0.isAcquaintance) ? `<button class="icon-btn" data-act="bank-open-for-sim" data-sim="${esc(p0.id)}" title="Перевести симолеоны через СимБанк">💳</button>` : ''
         })}
         <div class="chat-messages" id="chat-scroll-box">
           ${renderChatMessagesHtml(app, threadId)}
@@ -304,7 +304,7 @@ window.SimPulsePhoneApps = (function () {
                 <div class="avatar">${I.avatarSvg(c.name, c.accent, c.id)}</div>
                 <div class="row-main">
                   <div class="row-title">${esc(c.name)}</div>
-                  <div class="row-sub">${c.onLot ? '● На участке · ' : ''}${esc(c.mood)}</div>
+                  <div class="row-sub">${c.onLot ? '● На участке · ' : ''}${c.isAcquaintance ? 'Знакомый' : 'Незнакомец'} · ${esc(c.mood)}</div>
                 </div>
                 ${groupMode
                   ? `<div style="width:20px;height:20px;border-radius:6px;border:1.5px solid ${isSel ? '#5b9bff' : 'rgba(255,255,255,0.35)'};background:${isSel ? '#5b9bff' : 'transparent'};display:flex;align-items:center;justify-content:center;font-size:12px;">${isSel ? '✓' : ''}</div>`
@@ -382,8 +382,8 @@ window.SimPulsePhoneApps = (function () {
         <div class="app-view" style="padding-left:26px;">
           ${header(esc(selected.title), { sub: `${esc(selected.lotName)} · ${esc(selected.dateLabel)}` })}
           <div class="gallery-viewer">
-            <div style="border-radius:14px;overflow:hidden;border:1px solid rgba(255,255,255,0.16);background:#090f1f;">
-              ${I.photoCanvasSvg(selected)}
+            <div style="border-radius:14px;overflow:hidden;border:1px solid rgba(255,255,255,0.16);background:#090f1f;display:flex;align-items:center;justify-content:center;">
+              ${selected.imageUrl ? `<img src="${selected.imageUrl}" alt="" style="max-width:100%;max-height:100%;object-fit:contain;display:block;" />` : I.photoCanvasSvg(selected)}
             </div>
             <div style="display:flex;flex-direction:column;gap:6px;overflow-y:auto;">
               <div class="card" style="font-size:11px;line-height:1.4;">
@@ -418,14 +418,21 @@ window.SimPulsePhoneApps = (function () {
             <button class="tab-btn ${tab==='lots'?'active':''}" data-act="photo-tab" data-val="lots">По участкам</button>
             <button class="tab-btn ${tab==='dates'?'active':''}" data-act="photo-tab" data-val="dates">По датам</button>
           </div>
-          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
-            ${filtered.map(p => `
-              <div class="card card-click" style="padding:5px;" data-act="open-photo" data-id="${p.id}">
-                <div style="height:74px;border-radius:9px;overflow:hidden;margin-bottom:4px;">${I.photoCanvasSvg(p)}</div>
-                <div style="font-size:10.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${p.favorite ? '★ ' : ''}${esc(p.title)}</div>
-                <div style="font-size:9.5px;color:var(--text-dim);">${esc(p.dateLabel)}</div>
-              </div>`).join('')}
-          </div>
+          ${filtered.length ? `
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
+              ${filtered.map(p => `
+                <div class="card card-click" style="padding:5px;" data-act="open-photo" data-id="${p.id}">
+                  <div style="height:74px;border-radius:9px;overflow:hidden;margin-bottom:4px;">${I.photoCanvasSvg(p)}</div>
+                  <div style="font-size:10.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${p.favorite ? '★ ' : ''}${esc(p.title)}</div>
+                  <div style="font-size:9.5px;color:var(--text-dim);">${esc(p.dateLabel)}</div>
+                </div>`).join('')}
+            </div>` : `
+            <div class="card" style="text-align:center;color:var(--text-dim);padding:24px;">
+              <div style="font-size:24px;margin-bottom:6px;">📷</div>
+              <div style="font-weight:600;color:#fff;margin-bottom:4px;">Галерея пока пуста</div>
+              <div style="font-size:11.5px;margin-bottom:10px;">Откройте Камеру, наведите видоискатель на сцену или сима и нажмите спуск.</div>
+              <button class="btn btn-sm btn-primary" data-act="open-app" data-app="camera">Открыть видоискатель</button>
+            </div>`}
         </div>
       </div>`;
   }
@@ -601,79 +608,66 @@ window.SimPulsePhoneApps = (function () {
       </div>`;
   }
 
-  // ==================== BANK (DEMO OR LIVE HOUSEHOLD FUNDS) ====================
+  // ==================== SIMBANK (REAL HOUSEHOLD FUNDS ONLY) ====================
   function renderBank(app) {
-    const tab = app.ui.bankTab || 'summary';
-    const bank = app.state.bank || { balance: 14850, transactions: [], loans: [] };
-    const isLive = !!(app.state.settings && app.state.settings.bankLiveMode);
+    const tab = (app.ui.bankTab === 'summary' || app.ui.bankTab === 'transfer') ? app.ui.bankTab : 'transfer';
+    const bank = app.state.bank || { transactions: [] };
     const liveFunds = Number((app.state.game.activeSim && app.state.game.activeSim.funds) || 0);
-    const shownBalance = isLive ? liveFunds : Number(bank.balance || 0);
     const filter = app.ui.bankFilter || 'all';
-    const txs = (bank.transactions || []).filter(t => filter === 'all' || t.type === filter);
+    const txs = (bank.transactions || []).filter(t => !t.isDemo && (filter === 'all' || t.type === filter));
+    const acquaintances = (app.state.game.contacts || []).filter(c => c.isAcquaintance === true);
+    const preselectedId = app.ui.bankRecipientId || (acquaintances[0] ? acquaintances[0].id : '');
+    const busy = !!app.ui.bankTransferBusy;
 
     return `
       ${statusBar(app)}
       <div class="app-view">
-        ${header('СимБанк', { sub: isLive ? 'Реальный бюджет семьи' : 'Демо · Не меняет деньги семьи' })}
+        ${header('СимБанк', { sub: 'Реальный бюджет семьи The Sims 4' })}
         <div class="app-body">
-          <div class="card" style="background:linear-gradient(135deg,${isLive ? '#0b5345,#154360' : '#0f4c45,#17375e'});">
+          <div class="card" style="background:linear-gradient(135deg,#0b5345,#154360);">
             <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span style="font-size:11px;color:rgba(255,255,255,0.78);">${isLive ? 'Бюджет семьи в игре' : 'Демо-счёт'}</span>
-              <span class="${isLive ? 'live-pill' : 'demo-pill'}">${isLive ? '● Живой бюджет' : 'Демо'}</span>
+              <span style="font-size:11px;color:rgba(255,255,255,0.82);">Бюджет семьи</span>
+              <span class="live-pill">● The Sims 4</span>
             </div>
-            <div style="font-size:24px;font-weight:800;margin:4px 0;">§ ${shownBalance.toLocaleString('ru-RU')}</div>
-            <div class="toggle-row" style="padding:2px 0 0;">
-              <span style="font-size:10.5px;color:rgba(255,255,255,0.8);">Влиять на реальные симолеоны семьи</span>
-              <button class="switch ${isLive ? 'on' : ''}" data-act="toggle-setting" data-key="bankLiveMode"></button>
-            </div>
+            <div style="font-size:24px;font-weight:800;margin:4px 0 2px;">§ ${liveFunds.toLocaleString('ru-RU')}</div>
+            <div style="font-size:10.5px;color:rgba(220,240,255,0.76);">Переводы списываются из бюджета семьи и зачисляются знакомому симу.</div>
           </div>
           <div class="tabs-row">
-            <button class="tab-btn ${tab==='summary'?'active':''}" data-act="bank-tab" data-val="summary">История</button>
             <button class="tab-btn ${tab==='transfer'?'active':''}" data-act="bank-tab" data-val="transfer">Перевод</button>
-            <button class="tab-btn ${tab==='loans'?'active':''}" data-act="bank-tab" data-val="loans">Займы</button>
-            <button class="tab-btn ${tab==='people'?'active':''}" data-act="bank-tab" data-val="people">Люди</button>
+            <button class="tab-btn ${tab==='summary'?'active':''}" data-act="bank-tab" data-val="summary">История (${txs.length})</button>
           </div>
+          ${tab === 'transfer' ? `
+            <div class="card" style="display:flex;flex-direction:column;gap:8px;">
+              <div style="font-size:12px;font-weight:600;">Перевод знакомому симу</div>
+              ${acquaintances.length ? `
+                <select class="sp-input" id="bank-recipient" ${busy ? 'disabled' : ''}>
+                  ${acquaintances.map(c => `<option value="${esc(c.id)}|${esc(c.name)}" ${String(c.id) === String(preselectedId) ? 'selected' : ''}>${esc(c.name)}${typeof c.friendship === 'number' ? ` (дружба ${c.friendship})` : ''}</option>`).join('')}
+                </select>
+                <input class="sp-input" id="bank-amount" type="number" value="${esc(app.ui.bankAmountDraft || '250')}" min="1" max="${Math.max(1, liveFunds)}" placeholder="Сумма §" ${busy ? 'disabled' : ''} />
+                <button class="btn btn-primary" id="bank-send-btn" data-act="bank-send" ${busy || liveFunds < 1 ? 'disabled' : ''}>${busy ? 'Выполняем перевод…' : 'Перевести из бюджета'}</button>
+              ` : `
+                <div style="font-size:11.5px;color:var(--text-dim);line-height:1.45;">
+                  Нет знакомых симов для перевода. Познакомьтесь с персонажем в The Sims 4, чтобы он появился в списке получателей.
+                </div>
+              `}
+            </div>` : ''}
           ${tab === 'summary' ? `
             <div style="display:flex;gap:5px;">
               <button class="btn btn-sm ${filter==='all'?'btn-primary':''}" data-act="bank-filter" data-val="all">Все</button>
-              <button class="btn btn-sm ${filter==='in'?'btn-primary':''}" data-act="bank-filter" data-val="in">Доходы</button>
-              <button class="btn btn-sm ${filter==='out'?'btn-primary':''}" data-act="bank-filter" data-val="out">Расходы</button>
+              <button class="btn btn-sm ${filter==='out'?'btn-primary':''}" data-act="bank-filter" data-val="out">Списания</button>
+              <button class="btn btn-sm ${filter==='in'?'btn-primary':''}" data-act="bank-filter" data-val="in">Поступления</button>
             </div>
-            ${txs.map(t => `
+            ${txs.length ? txs.map(t => `
               <div class="list-row">
                 <div class="row-main">
                   <div class="row-title">${esc(t.title)}</div>
                   <div class="row-sub">${esc(t.person)} · ${esc(t.date)}</div>
                 </div>
                 <b style="color:${t.amount >= 0 ? '#3ddc97' : '#ff8a9b'};">${t.amount >= 0 ? '+' : ''}§${t.amount}</b>
-              </div>`).join('')}` : ''}
-          ${tab === 'transfer' ? `
-            <div class="card" style="display:flex;flex-direction:column;gap:8px;">
-              <div style="font-size:12px;font-weight:600;">${isLive ? 'Перевод симу (списывает из бюджета +3 дружбы)' : 'Демо-перевод симу'}</div>
-              <select class="sp-input" id="bank-recipient">
-                ${(app.state.game.contacts || []).map(c => `<option value="${esc(c.id)}|${esc(c.name)}">${esc(c.name)}</option>`).join('')}
-              </select>
-              <input class="sp-input" id="bank-amount" type="number" value="250" min="1" placeholder="Сумма §" />
-              <button class="btn btn-primary" data-act="bank-send">${isLive ? 'Перевести из бюджета' : 'Отправить (Демо)'}</button>
-            </div>` : ''}
-          ${tab === 'loans' ? `
-            <div class="card" style="display:flex;flex-direction:column;gap:6px;">
-              <div style="font-size:11.5px;font-weight:600;">Оформить новый займ (ставка 5%)</div>
-              <div style="display:flex;gap:6px;">
-                <button class="btn btn-sm btn-primary" style="flex:1;" data-act="bank-loan-take" data-amt="1000">+ §1 000</button>
-                <button class="btn btn-sm" style="flex:1;" data-act="bank-loan-take" data-amt="2500">+ §2 500</button>
-              </div>
-            </div>
-            ${(bank.loans || []).map(l => `
-              <div class="card">
-                <div style="display:flex;justify-content:space-between;align-items:center;">
-                  <div style="font-weight:600;">${esc(l.title)}</div>
-                  <button class="btn btn-sm btn-primary" data-act="bank-loan-pay" data-id="${esc(l.id)}" data-amt="${l.nextPayment || 250}">Погасить §${l.nextPayment || 250}</button>
-                </div>
-                <div style="font-size:11px;color:var(--text-dim);margin-top:3px;">Остаток: §${l.remaining} · Ставка ${l.rate}</div>
-              </div>`).join('')}` : ''}
-          ${tab === 'people' ? `
-            <div class="card" style="font-size:11.5px;color:var(--text-dim);">Банковский профиль: <b>${esc(app.state.game.activeSim.name)}</b><br/>Режим счёта: ${isLive ? 'Реальный бюджет семьи The Sims 4' : 'Демонстрационный'}.</div>` : ''}
+              </div>`).join('') : `
+              <div class="card" style="text-align:center;color:var(--text-dim);padding:18px;font-size:11.5px;">
+                История операций пуста. Выполненные переводы появятся здесь.
+              </div>`}` : ''}
         </div>
       </div>`;
   }

@@ -143,6 +143,9 @@ namespace SimPulseOverlay
         private static extern short GetAsyncKeyState(int vKey);
 
         [DllImport("user32.dll")]
+        private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll")]
         private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
 
         [DllImport("user32.dll")]
@@ -460,8 +463,19 @@ namespace SimPulseOverlay
                 }
                 else if (msg.StartsWith("CAPTURE:"))
                 {
-                    string fileName = msg.Substring(8).Trim();
-                    CaptureGamePhoto(fileName);
+                    string payload = msg.Substring(8).Trim();
+                    CaptureGamePhoto(payload);
+                }
+                else if (msg == "TOGGLE_TS4_TAB_CAM")
+                {
+                    if (!_standalone && _targetHwnd != IntPtr.Zero && IsWindow(_targetHwnd))
+                    {
+                        SetForegroundWindow(_targetHwnd);
+                        Thread.Sleep(40);
+                        keybd_event(0x09, 0, 0, UIntPtr.Zero);
+                        Thread.Sleep(25);
+                        keybd_event(0x09, 0, 0x0002, UIntPtr.Zero);
+                    }
                 }
                 else if (msg == "QUIT")
                 {
@@ -650,10 +664,35 @@ namespace SimPulseOverlay
             }
         }
 
-        private void CaptureGamePhoto(string fileName)
+        private void CaptureGamePhoto(string payload)
         {
             try
             {
+                string fileName = payload;
+                double rx = 0.0, ry = 0.0, rw = 1.0, rh = 1.0;
+                bool hasCrop = false;
+                if (!string.IsNullOrEmpty(payload) && payload.IndexOf('|') >= 0)
+                {
+                    string[] parts = payload.Split('|');
+                    fileName = parts[0].Trim();
+                    if (parts.Length >= 5)
+                    {
+                        double pRx, pRy, pRw, pRh;
+                        var inv = System.Globalization.CultureInfo.InvariantCulture;
+                        if (double.TryParse(parts[1], System.Globalization.NumberStyles.Float, inv, out pRx) &&
+                            double.TryParse(parts[2], System.Globalization.NumberStyles.Float, inv, out pRy) &&
+                            double.TryParse(parts[3], System.Globalization.NumberStyles.Float, inv, out pRw) &&
+                            double.TryParse(parts[4], System.Globalization.NumberStyles.Float, inv, out pRh))
+                        {
+                            rx = Math.Max(0.0, Math.Min(0.95, pRx));
+                            ry = Math.Max(0.0, Math.Min(0.95, pRy));
+                            rw = Math.Max(0.05, Math.Min(1.0 - rx, pRw));
+                            rh = Math.Max(0.05, Math.Min(1.0 - ry, pRh));
+                            hasCrop = true;
+                        }
+                    }
+                }
+
                 if (string.IsNullOrEmpty(fileName) || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
                     fileName = "shot_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".jpg";
 
@@ -665,27 +704,66 @@ namespace SimPulseOverlay
                 Rectangle bounds = _lastClientRect != Rectangle.Empty ? _lastClientRect : this.Bounds;
                 if (bounds.Width < 100 || bounds.Height < 100) bounds = Screen.PrimaryScreen.Bounds;
 
+                int capX = bounds.Left;
+                int capY = bounds.Top;
+                int capW = bounds.Width;
+                int capH = bounds.Height;
+                if (hasCrop)
+                {
+                    capX = bounds.Left + (int)Math.Round(rx * bounds.Width);
+                    capY = bounds.Top + (int)Math.Round(ry * bounds.Height);
+                    capW = Math.Max(120, (int)Math.Round(rw * bounds.Width));
+                    capH = Math.Max(120, (int)Math.Round(rh * bounds.Height));
+                    if (capX + capW > bounds.Right) capW = Math.Max(120, bounds.Right - capX);
+                    if (capY + capH > bounds.Bottom) capH = Math.Max(120, bounds.Bottom - capY);
+                }
+
                 bool wasVis = this.Visible;
                 if (wasVis) this.Hide();
                 Application.DoEvents();
-                Thread.Sleep(55);
+                Thread.Sleep(60);
 
-                using (Bitmap raw = new Bitmap(bounds.Width, bounds.Height))
+                using (Bitmap raw = new Bitmap(capW, capH))
                 {
                     using (Graphics g = Graphics.FromImage(raw))
                     {
-                        g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size);
+                        g.CopyFromScreen(capX, capY, 0, 0, new Size(capW, capH));
                     }
-                    int outW = 960;
-                    int outH = Math.Max(360, (int)(outW * ((double)bounds.Height / bounds.Width)));
+                    int maxSide = 1280;
+                    double scale = Math.Min(1.0, (double)maxSide / Math.Max(capW, capH));
+                    int outW = Math.Max(240, (int)Math.Round(capW * scale));
+                    int outH = Math.Max(240, (int)Math.Round(capH * scale));
                     using (Bitmap resized = new Bitmap(outW, outH))
                     {
                         using (Graphics gr = Graphics.FromImage(resized))
                         {
                             gr.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                            gr.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                            gr.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
                             gr.DrawImage(raw, 0, 0, outW, outH);
                         }
-                        resized.Save(outPath, System.Drawing.Imaging.ImageFormat.Jpeg);
+                        System.Drawing.Imaging.ImageCodecInfo jpgCodec = null;
+                        System.Drawing.Imaging.ImageCodecInfo[] codecs = System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders();
+                        for (int i = 0; i < codecs.Length; i++)
+                        {
+                            if (codecs[i].FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid)
+                            {
+                                jpgCodec = codecs[i];
+                                break;
+                            }
+                        }
+                        if (jpgCodec != null)
+                        {
+                            using (System.Drawing.Imaging.EncoderParameters ep = new System.Drawing.Imaging.EncoderParameters(1))
+                            {
+                                ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
+                                resized.Save(outPath, jpgCodec, ep);
+                            }
+                        }
+                        else
+                        {
+                            resized.Save(outPath, System.Drawing.Imaging.ImageFormat.Jpeg);
+                        }
                     }
                 }
 
