@@ -4,7 +4,7 @@ import re
 
 
 INVITE_INTENT_RE = re.compile(
-    r"(приход\w*|заход\w*|заглян\w*|приезжа\w*|приглаш\w*|в\s+гост\w*|ко\s+мне|к\s+себе|у\s+меня|домой|давай\s+ко\s+мне|come\s+over|visit\s+me)",
+    r"(приход\w*|заход\w*|заглян\w*|приезжа\w*|приед\w*|прид[её]ш\w*|приглаш\w*|в\s+гост\w*|ко\s+мне|к\s+себе|у\s+меня|домой|на\s+чай|на\s+кофе|на\s+ужин|посидим\s+у\s+меня|жду\s+тебя\s+(?:в|к|на|сегодня|завтра)|давай\s+ко\s+мне|come\s+over|visit\s+me)",
     re.IGNORECASE,
 )
 
@@ -187,12 +187,16 @@ def parse_invitation(text, clock_dict=None, lot_name="", home_lot_name="", invit
 
 
 def did_sim_accept_invitation(reply_text, ai_structured=None):
-    """Returns True if the Sim's reply accepts the invitation (and does not refuse)."""
-    if isinstance(ai_structured, dict) and isinstance(ai_structured.get("visitAccepted"), bool):
-        return bool(ai_structured.get("visitAccepted"))
+    """Returns True if the Sim's reply accepts the invitation (and does not refuse).
+
+    Note: an explicit Russian acceptance phrase in `reply_text` is NEVER overridden by
+    a default/stale `visitAccepted: false` from an LLM JSON template.
+    """
     txt = str(reply_text or "").strip()
-    if not txt:
+    if txt and REFUSAL_RE.search(txt):
         return False
-    if REFUSAL_RE.search(txt):
-        return False
-    return bool(ACCEPT_RE.search(txt))
+    if txt and ACCEPT_RE.search(txt):
+        return True
+    if isinstance(ai_structured, dict) and ai_structured.get("visitAccepted") is True:
+        return True
+    return False

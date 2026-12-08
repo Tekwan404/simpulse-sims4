@@ -183,6 +183,12 @@ class SimPulseAI {
     const scheduledVisits = (scene && Array.isArray(scene.scheduledVisits)) ? scene.scheduledVisits : [];
     const visitContextLines = scheduledVisits.map(v => {
       const verb = ru.pick(sim, 'договорился', 'договорилась', 'договорились');
+      if (v.status === 'arrived') {
+        return `- ВИЗИТ УЖЕ НАЧАЛСЯ: ты уже ${ru.pick(sim, 'пришёл', 'пришла', 'на месте')} на участок (${v.locationLabel || 'в гости'}). НЕ пиши, что сидишь дома!`;
+      }
+      if (v.status === 'summoning') {
+        return `- ВИЗИТ СЕЙЧАС: ты уже в пути на участок (${v.locationLabel || 'в гости'}). НЕ пиши, что сидишь дома!`;
+      }
       return `- ЗАПЛАНИРОВАННЫЙ ВИЗИТ (ОБЯЗАТЕЛЬНО ПОМНИ): ты уже ${verb} прийти в гости (${v.locationLabel || 'домой'}) — ${v.displayWhen || ''}. НЕ переспрашивай время и место и учитывай этот план в ответах (например, на «жду тебя»).`;
     }).join('\n');
     const rumorLines = rumors.map(r => `- ${r.summary}`).join('\n');
@@ -371,8 +377,8 @@ class SimPulseAI {
       isGroup
         ? `Это групповой чат в телефоне (${groupMembers.map(m => m.name).join(', ')}). Отвечай от своего имени (${targetSim.name}) кратко (1-2 предложения), как в мессенджере.`
         : 'Это личная переписка в телефоне. Отвечай живо и кратко (1-3 предложения), как в современном мессенджере.',
-      'Если пользователь приглашает тебя в гости и уже указал место и время (например, «домой сегодня в 18:00») — не переспрашивай их повторно; если соглашаешься, подтверди чётко и добавь "visitAccepted":true.',
-      'Верни СТРОГО JSON без markdown: {"reply":"текст ответа","emotion":"happy|flirty|inspired|playful|sad|angry|confident|tense|focused","friendshipDelta":число_от_-10_до_10,"romanceDelta":число_от_-8_до_10,"action":"none","newFact":"новый важный факт или пустая строка","promise":"договорённость/обещание о встрече или пустая строка","visitAccepted":false,"followUps":["короткий вариант ответа 1","вариант 2"]}.',
+      'Если пользователь приглашает тебя в гости и уже указал место и время (например, «домой сегодня в 18:00») — не переспрашивай их повторно; если соглашаешься, подтверди чётко и укажи "visitAccepted":true.',
+      'Верни СТРОГО JSON без markdown: {"reply":"текст ответа","emotion":"happy|flirty|inspired|playful|sad|angry|confident|tense|focused","friendshipDelta":число_от_-10_до_10,"romanceDelta":число_от_-8_до_10,"action":"none","newFact":"новый важный факт или пустая строка","promise":"договорённость/обещание о встрече или пустая строка","visitAccepted":true_или_false,"followUps":["короткий вариант ответа 1","вариант 2"]}.',
     ].join('\n\n');
 
     const messages = [{ role: 'system', content: sys }];

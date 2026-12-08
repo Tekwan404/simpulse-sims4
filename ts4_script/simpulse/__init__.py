@@ -304,7 +304,7 @@ class SimPulseRuntime(object):
         self._started = False
         self._last_snap_ts = 0.0
 
-    def run_on_main_thread(self, fn):
+    def run_on_main_thread(self, fn, timeout=1.5):
         if not IN_TS4:
             return fn()
         done = threading.Event()
@@ -319,8 +319,20 @@ class SimPulseRuntime(object):
                 done.set()
 
         self._main_queue.put(_job)
-        done.wait(0.35)
+        done.wait(float(timeout))
         return box["result"]
+
+    def drain_main_queue(self, limit=16):
+        """Drains queued HTTP bridge actions on TS4's main thread (safe to call even while game is paused)."""
+        for _ in range(int(limit)):
+            try:
+                job = self._main_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                job()
+            except Exception:
+                pass
 
     def run_on_main_thread_async(self, fn):
         """Non-blocking fire-and-forget enqueue onto TS4 main thread (zero HTTP response latency)."""
@@ -339,12 +351,7 @@ class SimPulseRuntime(object):
 
     def _tick_main_thread(self, _handle):
         try:
-            for _ in range(16):
-                try:
-                    job = self._main_queue.get_nowait()
-                except queue.Empty:
-                    break
-                job()
+            self.drain_main_queue(16)
             self.bridge.poll_pending_approach()
             self.bridge.poll_phone_call()
             self.bridge.poll_scheduled_visits()
@@ -397,12 +404,20 @@ class SimPulseRuntime(object):
             try:
                 if self._alarm_handle is not None:
                     alarms.cancel_alarm(self._alarm_handle)
-                self._alarm_handle = alarms.add_alarm(
-                    self,
-                    clock.interval_in_real_seconds(0.12),
-                    self._tick_main_thread,
-                    repeating=True,
-                )
+                if hasattr(alarms, "add_alarm_real_time"):
+                    self._alarm_handle = alarms.add_alarm_real_time(
+                        self,
+                        clock.interval_in_real_seconds(0.10),
+                        self._tick_main_thread,
+                        repeating=True,
+                    )
+                else:
+                    self._alarm_handle = alarms.add_alarm(
+                        self,
+                        clock.interval_in_real_seconds(0.10),
+                        self._tick_main_thread,
+                        repeating=True,
+                    )
             except Exception:
                 _boot_log("on_zone_ready alarm ERROR:\n" + traceback.format_exc())
         _boot_log("on_zone_ready: done")
@@ -467,4 +482,19 @@ if IN_TS4:
         return res
 
     Zone.on_loading_screen_animation_finished = _simpulse_zone_ready
+
+    # Hook Zone.update to drain queued main-thread actions on every frame even while the game is paused!
+    _orig_zone_update = getattr(Zone, "update", None)
+    if _orig_zone_update is not None:
+        def _simpulse_zone_update(self, *args, **kwargs):
+            res = _orig_zone_update(self, *args, **kwargs)
+            try:
+                if not _runtime._main_queue.empty():
+                    _runtime.drain_main_queue(8)
+            except Exception:
+                pass
+            return res
+
+        Zone.update = _simpulse_zone_update
+
     _boot_log("IN_TS4 hooks registered cleanly")

@@ -1487,8 +1487,8 @@
       }
       case 'chat-invite':
         app.sendChat(btn.getAttribute('data-thread'), {
-          text: 'Приглашаю тебя заглянуть ко мне!',
-          inviteCard: { lot: app.state.game.lot.name || 'Текущий участок' },
+          text: 'Приглашаю тебя на участок прямо сейчас!',
+          inviteCard: { lot: app.state.game.lot.name || 'Текущий участок', immediate: true },
         });
         break;
       case 'open-sheet':

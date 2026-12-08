@@ -198,8 +198,8 @@ window.SimPulsePhoneApps = (function () {
       ? msgs.map(m => {
           if (m.type === 'system_visit') {
             const st = m.visitStatus || 'scheduled';
-            const icon = st === 'arrived' ? '✓' : (st === 'failed' ? '⚠' : '📅');
-            const label = String(m.text || '').replace(/^[✓⚠📅]\s*/, '');
+            const icon = st === 'arrived' ? '✓' : (st === 'failed' ? '⚠' : (st === 'summoning' ? '⏳' : '📅'));
+            const label = String(m.text || '').replace(/^[✓⚠📅⏳]\s*/, '');
             return `
               <div class="msg-system-visit ${esc(st)}" data-msg-id="${esc(m.id)}" data-visit-id="${esc(m.visitId || '')}">
                 <span>${icon} ${esc(label)}</span>
@@ -225,7 +225,7 @@ window.SimPulsePhoneApps = (function () {
           return `
             <div class="msg-wrap ${isMe ? 'me' : 'other'}" data-msg-id="${esc(m.id)}">
               ${(!isMe && th.isGroup) ? `<div class="msg-author">${esc(m.senderName)}</div>` : ''}
-              <div class="msg-bubble" ${m.status === 'failed' ? 'style="opacity:0.82;border:1px solid rgba(255,92,114,0.6);"' : ''}><div class="msg-text">${esc((m.text || '').trim())}</div>${m.attachment ? `<div class="invite-card">🖼 Фото: <b>${esc(m.attachment.title)}</b></div>` : ''}${m.inviteCard ? `<div class="invite-card">📍 <b>Приглашение:</b> ${esc(m.inviteCard.lot)}<div style="font-size:10px;color:var(--text-dim);margin-top:2px;">Статус: Принято (локально)</div></div>` : ''}</div>
+              <div class="msg-bubble" ${m.status === 'failed' ? 'style="opacity:0.82;border:1px solid rgba(255,92,114,0.6);"' : ''}><div class="msg-text">${esc((m.text || '').trim())}</div>${m.attachment ? `<div class="invite-card">🖼 Фото: <b>${esc(m.attachment.title)}</b></div>` : ''}${m.inviteCard ? `<div class="invite-card">📍 <b>Приглашение на участок:</b> ${esc(m.inviteCard.lot)}</div>` : ''}</div>
               <div class="msg-meta">${esc(m.timeLabel || '')} ${statusHtml}${m.friendshipDelta ? ` · ${m.friendshipDelta > 0 ? '💚+' : '💔'}${m.friendshipDelta}` : ''}${m.romanceDelta ? ` · 💗+${m.romanceDelta}` : ''}</div>
               ${retryRow}
             </div>`;
@@ -268,7 +268,7 @@ window.SimPulsePhoneApps = (function () {
             const chips = lastIn ? lastIn.followUps.slice(0, 2) : ['Привет! Как твой день?'];
             return chips.map(ch => `<button class="quick-chip" data-act="chat-quick" data-text="${esc(ch)}">${esc(ch)}</button>`).join('');
           })()}
-          <button class="quick-chip" data-act="chat-invite" data-thread="${esc(threadId)}">📍 Пригласить</button>
+          <button class="quick-chip" data-act="chat-invite" data-thread="${esc(threadId)}">📍 Позвать на участок</button>
           <button class="quick-chip" data-act="chat-sim-error" data-thread="${esc(threadId)}" title="Проверить кнопку «Повторить» при ошибке">⚠ Тест ошибки</button>
         </div>
         <div class="chat-composer">
@@ -280,10 +280,11 @@ window.SimPulsePhoneApps = (function () {
       </div>`;
   }
 
-  // ==================== CONTACTS & NEW GROUP ====================
+  // ==================== CONTACTS & NEW GROUP (REAL TS4 ACQUAINTANCES ONLY) ====================
   function renderContacts(app) {
     const q = (app.ui.contactSearch || '').toLowerCase();
-    const contacts = (app.state.game.contacts || []).filter(c =>
+    const acquaintances = (app.state.game.contacts || []).filter(c => c.isAcquaintance === true);
+    const contacts = acquaintances.filter(c =>
       !q || c.name.toLowerCase().includes(q)
     );
     const groupMode = !!app.ui.groupCreateMode;
@@ -293,33 +294,39 @@ window.SimPulsePhoneApps = (function () {
       ${statusBar(app)}
       <div class="app-view">
         ${header(groupMode ? 'Новая группа' : 'Контакты', {
-          sub: groupMode ? `Выбрано: ${picked.length}` : `${contacts.length} персонажей`
+          sub: groupMode ? `Выбрано: ${picked.length}` : `${acquaintances.length} знакомых`
         })}
         <div class="app-body">
-          <input class="sp-input" id="contact-search-input" placeholder="Поиск сима..." value="${esc(app.ui.contactSearch || '')}" />
+          <input class="sp-input" id="contact-search-input" placeholder="Поиск знакомого сима..." value="${esc(app.ui.contactSearch || '')}" />
           ${!groupMode ? `
             <div class="list-row" style="border-color:rgba(91,155,255,0.4);background:rgba(91,155,255,0.14);" data-act="open-new-group">
               <div class="avatar" style="background:linear-gradient(135deg,#4b8dff,#7360ff);font-size:16px;">👥</div>
               <div class="row-main">
                 <div class="row-title">Новая группа</div>
-                <div class="row-sub">Выберите нескольких участников</div>
+                <div class="row-sub">Выберите знакомых участников</div>
               </div>
             </div>` : `
             <input class="sp-input" id="group-title-input" placeholder="Название группы (необязательно)" value="${esc(app.ui.groupTitle || '')}" />`}
-          ${contacts.map(c => {
+          ${contacts.length ? contacts.map(c => {
             const isSel = picked.includes(c.id);
+            const relTag = (c.relBits && c.relBits[0]) || 'Знакомый';
             return `
               <div class="list-row" data-act="${groupMode ? 'toggle-group-member' : 'start-dm'}" data-sim="${esc(c.id)}">
                 <div class="avatar">${I.avatarSvg(c.name, c.accent, c.id)}</div>
                 <div class="row-main">
                   <div class="row-title">${esc(c.name)}</div>
-                  <div class="row-sub">${c.onLot ? '● На участке · ' : ''}${c.isAcquaintance ? 'Знакомый' : 'Незнакомец'} · ${esc(c.mood)}</div>
+                  <div class="row-sub">${c.onLot ? '● На участке · ' : ''}${esc(relTag)} · ${esc(c.mood)}</div>
                 </div>
                 ${groupMode
                   ? `<div style="width:20px;height:20px;border-radius:6px;border:1.5px solid ${isSel ? '#5b9bff' : 'rgba(255,255,255,0.35)'};background:${isSel ? '#5b9bff' : 'transparent'};display:flex;align-items:center;justify-content:center;font-size:12px;">${isSel ? '✓' : ''}</div>`
                   : `<div style="display:flex;gap:4px;"><button class="icon-btn" data-act="open-sim-radial" data-sim="${esc(c.id)}" title="Круговое меню сима">💬</button><button class="icon-btn" data-act="open-profile-sim" data-sim="${esc(c.id)}" title="Профиль и память">👤</button></div>`}
               </div>`;
-          }).join('')}
+          }).join('') : `
+            <div class="card" style="text-align:center;color:var(--text-dim);padding:18px;font-size:11.5px;line-height:1.45;">
+              ${acquaintances.length === 0
+                ? 'В телефонной книге пока никого нет. Познакомьтесь с персонажем в The Sims 4, чтобы он появился в контактах.'
+                : 'По запросу ничего не найдено.'}
+            </div>`}
         </div>
         ${groupMode ? `
           <div style="padding:8px 12px;border-top:1px solid rgba(255,255,255,0.1);background:rgba(12,18,34,0.96);display:flex;gap:8px;">

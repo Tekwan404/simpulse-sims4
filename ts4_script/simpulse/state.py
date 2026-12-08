@@ -658,11 +658,14 @@ class SimPulseStore(object):
     def get_active_visits_for_sim(self, sim_id, thread_id=None):
         sid = str(sim_id or "")
         tid = str(thread_id or "") if thread_id else None
+        now_s = int(time.time())
         with self.lock:
             out = []
             for v in self.data.get("scheduledVisits", []):
-                if v.get("status") not in ("scheduled", "summoning"):
-                    continue
+                st = v.get("status")
+                if st not in ("scheduled", "summoning"):
+                    if not (st == "arrived" and (now_s - int(v.get("createdAt") or 0)) <= 1800):
+                        continue
                 if sid and str(v.get("simId", "")) == sid:
                     out.append(dict(v))
                 elif tid and str(v.get("threadId", "")) == tid:

@@ -727,13 +727,21 @@ class GameBridge(object):
                 abs_day = day_idx
             cur_zone_id = str(getattr(zone, "id", "") or "")
             home_zone_id = ""
+            is_home_lot = False
             try:
                 hh = active_info.household
                 if hh is not None:
                     home_zone_id = str(getattr(hh, "home_zone_id", "") or "")
+                    if cur_zone_id and home_zone_id and cur_zone_id == home_zone_id:
+                        is_home_lot = True
+                    elif hasattr(services, "owning_household_id_of_active_lot"):
+                        if services.owning_household_id_of_active_lot() == hh.id:
+                            is_home_lot = True
+                    elif not home_zone_id:
+                        is_home_lot = True
             except Exception:
                 home_zone_id = ""
-            is_home_lot = bool(cur_zone_id and home_zone_id and cur_zone_id == home_zone_id)
+                is_home_lot = True
             snap = {
                 "inGame": True,
                 "inLiveMode": True,
@@ -1150,7 +1158,7 @@ class GameBridge(object):
             in_same_group = False
 
         # If TS4 already placed both Sims into the same SocialGroup within speaking range, conversation has started!
-        if in_same_group and dist <= 5.5:
+        if in_same_group and dist <= 6.0:
             return True
 
         cur_si = si if (si is not None and not bool(getattr(si, "is_finishing", False))) else self._find_active_chat_si(active_sim, target_inst)
@@ -1295,8 +1303,34 @@ class GameBridge(object):
             return "target_busy", "Не удалось подойти к симу: собеседник сейчас занят или недоступен для разговора.", raw_reason or "unknown"
         return "enqueue_rejected", "Не удалось подойти к симу: причина неизвестна (игра отклонила действие).", raw_reason or "unknown"
 
-    def begin_approach(self, sim_id, target_name="", target_gender=None):
-        """Queues sim_Chat on active_sim and starts tracking until TS4 confirms the conversation started or failed."""
+    def reserve_approach(self, sim_id, target_name="", target_gender=None):
+        """Thread-safe reservation called from HTTP thread BEFORE main-thread enqueue so timeouts never produce false failures."""
+        contact = self._find_contact_dict(sim_id)
+        now_ts = time.time()
+        with self._lock:
+            self._approach_seq += 1
+            approach_id = "ap_{}".format(self._approach_seq)
+            self._pending_approach = {
+                "id": approach_id,
+                "simId": str(sim_id or ""),
+                "targetName": target_name or (contact.get("name") if contact else "Собеседник"),
+                "targetGender": target_gender or (contact.get("gender") if contact else None),
+                "si": None,
+                "createdAt": now_ts,
+                "lastProgressAt": now_ts,
+                "lastDist": None,
+                "noLiveSince": None,
+                "awaitingEnqueue": True,
+                "status": "approaching",
+                "distance": contact.get("distance") if contact else None,
+                "reasonCode": None,
+                "reasonText": None,
+                "gameReason": None,
+            }
+            return approach_id
+
+    def begin_approach(self, sim_id, target_name="", target_gender=None, approach_id=None):
+        """Queues sim_Chat on active_sim (or reuses active conversation immediately) and tracks until TS4 confirms."""
         contact = self._find_contact_dict(sim_id)
         target_meta = {
             "id": str(sim_id or ""),
@@ -1305,9 +1339,49 @@ class GameBridge(object):
             "gender": target_gender or (contact.get("gender") if contact else None),
         }
 
+        def _finish_reserved(status, distance=None, reason_code=None, reason_text=None, game_reason=None, si=None):
+            with self._lock:
+                ap = self._pending_approach
+                if approach_id and ap is not None and ap.get("id") == approach_id:
+                    ap["awaitingEnqueue"] = False
+                    ap["status"] = status
+                    if distance is not None:
+                        ap["distance"] = distance
+                        ap["lastDist"] = distance
+                    ap["si"] = si
+                    ap["reasonCode"] = reason_code
+                    ap["reasonText"] = reason_text
+                    ap["gameReason"] = game_reason
+                    ap["lastProgressAt"] = time.time()
+                    return ap["id"]
+                if status == "approaching":
+                    self._approach_seq += 1
+                    aid = approach_id or "ap_{}".format(self._approach_seq)
+                    now_ts = time.time()
+                    self._pending_approach = {
+                        "id": aid,
+                        "simId": str(sim_id),
+                        "targetName": target_meta["name"],
+                        "targetGender": target_meta.get("gender"),
+                        "si": si,
+                        "createdAt": now_ts,
+                        "lastProgressAt": now_ts,
+                        "lastDist": distance,
+                        "noLiveSince": None,
+                        "awaitingEnqueue": False,
+                        "status": "approaching",
+                        "distance": distance,
+                        "reasonCode": None,
+                        "reasonText": None,
+                        "gameReason": None,
+                    }
+                    return aid
+                self._pending_approach = None
+                return approach_id or "immediate"
+
         if not IN_TS4:
-            self._pending_approach = None
-            return {"ok": True, "approachId": "demo_now", "status": "started", "distance": 2.0}
+            aid = _finish_reserved("started", distance=2.0)
+            return {"ok": True, "approachId": aid, "status": "started", "distance": 2.0}
         try:
             import sims4.resources
             from interactions.context import InteractionContext, QueueInsertStrategy
@@ -1315,8 +1389,8 @@ class GameBridge(object):
 
             client = services.client_manager().get_first_client()
             if client is None or client.active_sim is None:
-                self._pending_approach = None
                 msg = "Не удалось подойти к симу: активный сим сейчас недоступен."
+                _finish_reserved("failed", reason_code="active_missing", reason_text=msg, game_reason="active_sim is None")
                 self.log_diagnostic("precheck", "sim_Chat", "active_missing", "active_sim is None", msg, {"simId": str(sim_id)})
                 return {"ok": False, "status": "failed", "reasonCode": "active_missing", "reasonText": msg}
 
@@ -1331,8 +1405,8 @@ class GameBridge(object):
                         target_meta["firstName"] = getattr(tsi, "first_name", "") or target_meta["firstName"]
 
             if target_inst is None:
-                self._pending_approach = None
                 msg = "Не удалось подойти к симу: {}".format(ru_grammar.sim_left_lot(target_meta))
+                _finish_reserved("failed", reason_code="target_left_lot", reason_text=msg, game_reason="target sim instance not on lot")
                 self.log_diagnostic("precheck", "sim_Chat", "target_left_lot", "target sim instance not on lot", msg, {"simId": str(sim_id), "targetName": target_meta["name"]})
                 self.show_native_notification("approach_fail_pre_{}_{}".format(sim_id, int(time.time() // 2)), "Не удалось подойти к симу", "{} Реплика сохранена в черновике.".format(ru_grammar.sim_left_lot(target_meta)), sim_id=sim_id)
                 return {
@@ -1349,11 +1423,12 @@ class GameBridge(object):
             except Exception:
                 dist = 0.0
 
+            # If Sims are ALREADY in conversation with each other -> reuse current conversation immediately without queueing a new approach!
             existing_si = self._find_active_chat_si(active_sim, target_inst)
             if self._is_conversation_started(active_sim, target_inst, existing_si):
-                self._pending_approach = None
-                self._last_action_debug = {"action": "approach", "status": "started_immediately", "distance": dist}
-                return {"ok": True, "approachId": "immediate", "status": "started", "distance": dist}
+                aid = _finish_reserved("started", distance=dist, si=existing_si)
+                self._last_action_debug = {"action": "approach", "status": "started_immediately", "reusedConversation": True, "distance": dist}
+                return {"ok": True, "approachId": aid, "status": "started", "reusedConversation": True, "distance": dist}
 
             si = None
             if existing_si is not None and not bool(getattr(existing_si, "is_finishing", False)):
@@ -1364,8 +1439,8 @@ class GameBridge(object):
                     affordance_mgr = services.get_instance_manager(sims4.resources.Types.INTERACTION)
                     chat_aff = affordance_mgr.get(sims4.resources.get_resource_key(13998, sims4.resources.Types.INTERACTION))
                 if chat_aff is None:
-                    self._pending_approach = None
                     msg = "Не удалось подойти к симу: действие разговора не найдено в игре."
+                    _finish_reserved("failed", reason_code="affordance_missing", reason_text=msg, game_reason="sim_Chat 13998 missing")
                     self.log_diagnostic("precheck", "sim_Chat", "affordance_missing", "sim_Chat 13998 missing", msg, {"simId": str(sim_id)})
                     self.show_native_notification("approach_fail_aff_{}".format(int(time.time() // 2)), "Не удалось подойти к симу", "Действие разговора не найдено в игре. Реплика сохранена в черновике.", sim_id=sim_id)
                     return {"ok": False, "status": "failed", "reasonCode": "affordance_missing", "reasonText": msg}
@@ -1385,8 +1460,8 @@ class GameBridge(object):
                     si = self._find_active_chat_si(active_sim, target_inst)
 
                 if not bool(res) and si is None:
-                    self._pending_approach = None
                     rcode, rmsg, raw_reason = self._classify_approach_enqueue_failure(res, target_meta)
+                    _finish_reserved("failed", distance=dist, reason_code=rcode, reason_text=rmsg, game_reason=raw_reason)
                     self._last_action_debug = {"action": "approach", "status": "push_failed", "reasonCode": rcode, "gameReason": raw_reason}
                     self.log_diagnostic("enqueue", "sim_Chat", rcode, raw_reason, rmsg, {"simId": str(sim_id), "targetName": target_meta["name"], "distance": dist})
                     self.show_native_notification("approach_fail_enq_{}_{}".format(sim_id, int(time.time() // 2)), "Не удалось подойти к симу", "{} Реплика сохранена в черновике.".format(rmsg.replace("Не удалось подойти к симу: ", "")), sim_id=sim_id)
@@ -1398,34 +1473,15 @@ class GameBridge(object):
                         "reasonText": rmsg,
                     }
 
-            self._approach_seq += 1
-            approach_id = "ap_{}".format(self._approach_seq)
-            now_ts = time.time()
-            with self._lock:
-                self._pending_approach = {
-                    "id": approach_id,
-                    "simId": str(sim_id),
-                    "targetName": target_meta["name"],
-                    "targetGender": target_meta.get("gender"),
-                    "si": si,
-                    "createdAt": now_ts,
-                    "lastProgressAt": now_ts,
-                    "lastDist": dist,
-                    "noLiveSince": None,
-                    "status": "approaching",
-                    "distance": dist,
-                    "reasonCode": None,
-                    "reasonText": None,
-                    "gameReason": None,
-                }
-            self._last_action_debug = {"action": "approach", "status": "approaching", "id": approach_id, "distance": dist}
-            return {"ok": True, "approachId": approach_id, "status": "approaching", "distance": dist}
+            aid = _finish_reserved("approaching", distance=dist, si=si)
+            self._last_action_debug = {"action": "approach", "status": "approaching", "id": aid, "distance": dist}
+            return {"ok": True, "approachId": aid, "status": "approaching", "distance": dist}
         except Exception as exc:
-            self._pending_approach = None
-            msg = "Не удалось подойти к симу: причина неизвестна."
+            msg = "Не удалось подойти к симу: ошибка запуска действия."
+            _finish_reserved("failed", reason_code="error", reason_text=msg, game_reason=str(exc))
             self._last_action_debug = {"action": "approach", "error": str(exc)}
             self.log_diagnostic("enqueue", "sim_Chat", "exception", str(exc), msg, {"simId": str(sim_id)})
-            self.show_native_notification("approach_fail_exc_{}_{}".format(sim_id, int(time.time() // 2)), "Не удалось подойти к симу", "Причина неизвестна. Реплика сохранена в черновике.", sim_id=sim_id)
+            self.show_native_notification("approach_fail_exc_{}_{}".format(sim_id, int(time.time() // 2)), "Не удалось подойти к симу", "Ошибка запуска действия. Реплика сохранена в черновике.", sim_id=sim_id)
             return {"ok": False, "status": "failed", "reasonCode": "error", "gameReason": str(exc), "reasonText": msg}
 
     def poll_pending_approach(self):
@@ -1461,6 +1517,10 @@ class GameBridge(object):
 
         try:
             now = time.time()
+            if ap.get("awaitingEnqueue"):
+                if now - ap.get("createdAt", now) > 12.0:
+                    _fail("main_thread_timeout", "игра слишком долго не отвечала на запуск разговора.", "awaitingEnqueue_timeout_12s")
+                return
             client = services.client_manager().get_first_client()
             active_sim = client.active_sim if client is not None else None
             if active_sim is None:
@@ -2525,94 +2585,128 @@ class GameBridge(object):
                 return {"ok": False, "error": "Ошибка перевода: {}".format(exc)}
 
     def summon_sim_for_visit(self, visit):
-        """Summons an invited Sim onto the current lot using TS4's native VisitSituation (with SimSpawner fallback)."""
+        """Reliably summons an invited Sim onto the current lot in TS4 (SimSpawner + VisitSituation + diagnostics)."""
         sid = str(visit.get("simId", "") or "").strip()
         if callable(self._visit_test_summon_hook):
             return self._visit_test_summon_hook(visit)
         if not IN_TS4:
             return {"ok": True, "arrived": True, "demo": True}
         if not sid or not sid.isdigit():
+            self.log_diagnostic("visit", "summon_sim_for_visit", "bad_sim_id", "invalid simId=" + sid, "Некорректный идентификатор сима")
             return {"ok": False, "reason": "Некорректный идентификатор сима."}
+        attempts = []
         try:
             import sims4.resources
             client = services.client_manager().get_first_client()
             if client is None or client.active_sim_info is None:
                 return {"ok": False, "reason": "Активный сим недоступен."}
             active_info = client.active_sim_info
+            active_sim = client.active_sim
             sim_info = services.sim_info_manager().get(int(sid))
             if sim_info is None:
+                self.log_diagnostic("visit", "summon_sim_for_visit", "sim_missing", "sim_info is None", "Персонаж не найден", {"simId": sid})
                 return {"ok": False, "reason": "Персонаж не найден в сохранении."}
+            if getattr(sim_info, "is_baby", False):
+                return {"ok": False, "reason": "Младенец не может прийти в гости самостоятельно."}
 
-            # Already on lot -> walk over to greet active Sim
+            # Already on lot -> walk over to greet active Sim (confirmed by TS4!)
             existing_inst = self._find_sim_instance(sid)
             if existing_inst is not None:
                 try:
                     self.ensure_sims_chatting(sid, force=False)
                 except Exception:
                     pass
+                self.log_diagnostic("visit", "summon_sim_for_visit", "already_on_lot", "instanced", "Сим уже на участке", {"simId": sid})
                 return {"ok": True, "arrived": True, "alreadyOnLot": True}
 
-            # Primary: Native TS4 VisitSituation (tuning 16184 = situation_visit)
-            sit_id = None
+            # Compute a clean arrival position near lot spawn point / front door
+            spawn_pos = None
+            try:
+                zone = services.current_zone()
+                if zone is not None and hasattr(zone, "get_spawn_point"):
+                    sp = zone.get_spawn_point()
+                    if sp is not None and hasattr(sp, "get_approximate_center"):
+                        spawn_pos = sp.get_approximate_center()
+            except Exception:
+                spawn_pos = None
+            if spawn_pos is None:
+                try:
+                    lot = services.active_lot()
+                    fd = lot.get_front_door() if (lot is not None and hasattr(lot, "get_front_door")) else None
+                    if fd is not None and hasattr(fd, "position"):
+                        spawn_pos = fd.position
+                except Exception:
+                    spawn_pos = None
+
+            # Primary reliable method in TS4: SimSpawner.spawn_sim + create_visit_situation!
+            try:
+                from sims.sim_spawner import SimSpawner
+                try:
+                    spawned = SimSpawner.spawn_sim(sim_info, sim_position=spawn_pos) if spawn_pos is not None else SimSpawner.spawn_sim(sim_info)
+                except TypeError:
+                    spawned = SimSpawner.spawn_sim(sim_info)
+                attempts.append("SimSpawner.spawn_sim={}".format(spawned))
+                inst = self._find_sim_instance(sid)
+                if inst is not None:
+                    try:
+                        sit_mgr = services.get_zone_situation_manager()
+                        if sit_mgr is not None and hasattr(sit_mgr, "create_visit_situation"):
+                            sit_mgr.create_visit_situation(inst)
+                            attempts.append("create_visit_situation=ok")
+                    except Exception as vs_exc:
+                        attempts.append("create_visit_situation_err={}".format(vs_exc))
+                    try:
+                        self.ensure_sims_chatting(sid, force=False)
+                    except Exception:
+                        pass
+                    self.log_diagnostic("visit", "summon_sim_for_visit", "spawned_and_arrived", "; ".join(attempts), "Сим прибыл на участок", {"simId": sid})
+                    return {"ok": True, "arrived": True, "spawnedDirect": True}
+            except Exception as sp_exc:
+                attempts.append("SimSpawner_err={}".format(sp_exc))
+
+            # Secondary async spawn fallback: SimSpawnerService.submit_request
+            try:
+                spawner_svc = services.sim_spawner_service() if hasattr(services, "sim_spawner_service") else None
+                if spawner_svc is not None:
+                    from sims.sim_spawner_service import SimSpawnRequest, SimSpawnReason, SimSpawnLocationStrategy
+                    strat = SimSpawnLocationStrategy(spawn_pos) if spawn_pos is not None else None
+                    req = SimSpawnRequest(sim_info, SimSpawnReason.DEFAULT, strat)
+                    spawner_svc.submit_request(req)
+                    attempts.append("sim_spawner_service.submit_request=ok")
+                    self.log_diagnostic("visit", "summon_sim_for_visit", "summoning_async", "; ".join(attempts), "Запрос на прибытие отправлен", {"simId": sid})
+                    return {"ok": True, "arrived": False, "summoning": True}
+            except Exception as svc_exc:
+                attempts.append("spawner_svc_err={}".format(svc_exc))
+
+            # Tertiary fallback: Native TS4 VisitSituation with resolved job
             try:
                 from situations.situation_guest_list import SituationGuestList, SituationGuestInfo, SituationInvitationPurpose
                 sit_mgr = services.get_zone_situation_manager()
                 sit_instance_mgr = services.get_instance_manager(sims4.resources.Types.SITUATION)
                 sit_type = sit_instance_mgr.get(sims4.resources.get_resource_key(16184, sims4.resources.Types.SITUATION))
-                if sit_type is None:
-                    for st in sit_instance_mgr.types.values():
-                        sname = getattr(st, "__name__", "").lower()
-                        if sname in ("situation_visit", "visit_situation", "situation_greeted_npc_visiting_npc"):
-                            sit_type = st
-                            break
                 if sit_type is not None and sit_mgr is not None:
-                    guest_list = SituationGuestList(invite_only=True, host_sim_id=active_info.sim_id)
-                    default_job = sit_type.default_job() if hasattr(sit_type, "default_job") else None
-                    if default_job is not None:
-                        guest_info = SituationGuestInfo.construct_from_purpose(
-                            sim_info.sim_id,
-                            default_job,
-                            SituationInvitationPurpose.INVITED,
-                        )
-                        guest_list.add_guest_info(guest_info)
-                        sit_id = sit_mgr.create_situation(
-                            sit_type,
-                            guest_list=guest_list,
-                            user_facing=False,
-                        )
+                    job = sit_type.default_job() if hasattr(sit_type, "default_job") else None
+                    if job is None and hasattr(sit_type, "get_tuned_jobs"):
+                        jobs = list(sit_type.get_tuned_jobs())
+                        job = jobs[0] if jobs else None
+                    if job is not None:
+                        guest_list = SituationGuestList(invite_only=True, host_sim_id=active_info.sim_id)
+                        guest_list.add_guest_info(SituationGuestInfo.construct_from_purpose(
+                            sim_info.sim_id, job, SituationInvitationPurpose.INVITED
+                        ))
+                        sit_id = sit_mgr.create_situation(sit_type, guest_list=guest_list, user_facing=False)
+                        attempts.append("create_situation={}".format(sit_id))
+                        if sit_id is not None:
+                            self.log_diagnostic("visit", "summon_sim_for_visit", "summoning_sit", "; ".join(attempts), "Запущена ситуация визита", {"simId": sid})
+                            return {"ok": True, "arrived": False, "summoning": True, "situationId": str(sit_id)}
             except Exception as sit_exc:
-                self.log_diagnostic("visit", "VisitSituation", "sit_error", str(sit_exc), "Ошибка запуска VisitSituation", {"simId": sid})
-                sit_id = None
+                attempts.append("VisitSituation_err={}".format(sit_exc))
 
-            if sit_id is not None:
-                return {"ok": True, "arrived": False, "summoning": True, "situationId": str(sit_id)}
-
-            # Secondary fallback: SimSpawner.spawn_sim + create_visit_situation
-            try:
-                from sims.sim_spawner import SimSpawner
-                spawned = SimSpawner.spawn_sim(sim_info)
-                if spawned:
-                    inst = self._find_sim_instance(sid)
-                    if inst is not None:
-                        try:
-                            sit_mgr = services.get_zone_situation_manager()
-                            if sit_mgr is not None and hasattr(sit_mgr, "create_visit_situation"):
-                                sit_mgr.create_visit_situation(inst)
-                        except Exception:
-                            pass
-                        try:
-                            self.ensure_sims_chatting(sid, force=False)
-                        except Exception:
-                            pass
-                        return {"ok": True, "arrived": True, "spawnedDirect": True}
-                    return {"ok": True, "arrived": False, "summoning": True, "spawnedDirect": True}
-            except Exception as sp_exc:
-                self.log_diagnostic("visit", "SimSpawner", "spawn_error", str(sp_exc), "Ошибка спавна сима для визита", {"simId": sid})
-                return {"ok": False, "reason": "Игра не смогла пригласить сима на участок."}
-
-            return {"ok": False, "reason": "Персонаж сейчас недоступен для визита."}
+            raw_trace = "; ".join(attempts) or "no_spawn_method_succeeded"
+            self.log_diagnostic("visit", "summon_sim_for_visit", "all_methods_failed", raw_trace, "Игра не смогла пригласить сима на участок", {"simId": sid})
+            return {"ok": False, "reason": "Игра не смогла пригласить сима на участок."}
         except Exception as exc:
-            self.log_diagnostic("visit", "summon_sim_for_visit", "exception", str(exc), "Сбой запуска визита", {"simId": sid})
+            self.log_diagnostic("visit", "summon_sim_for_visit", "exception", str(exc) + " | " + "; ".join(attempts), "Сбой запуска визита", {"simId": sid})
             return {"ok": False, "reason": "Не удалось запустить визит в игре."}
 
     def poll_scheduled_visits(self):

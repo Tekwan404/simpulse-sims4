@@ -519,11 +519,18 @@ class SimPulseHTTPServer(object):
                                         invite_card=prev_m.get("inviteCard"),
                                     )
                                     break
-                        if parsed_inv is not None and visits.did_sim_accept_invitation(first_reply_text, ai_reply):
+                        is_immediate_btn = isinstance(body.get("inviteCard"), dict) and bool(body.get("inviteCard").get("immediate"))
+                        if parsed_inv is not None and (
+                            visits.did_sim_accept_invitation(first_reply_text, ai_reply)
+                            or (is_immediate_btn and not visits.REFUSAL_RE.search(first_reply_text))
+                        ):
                             target_contact = parent.bridge._find_contact_dict(primary_sid) or primary_part
                             sim_name = target_contact.get("name") or (replies_list[0].get("senderName") if replies_list else "Сим")
                             sim_first = target_contact.get("firstName") or str(sim_name).split(" ")[0]
                             vis_rec = dict(parsed_inv)
+                            if is_immediate_btn:
+                                vis_rec["isImmediate"] = True
+                                vis_rec["displayWhen"] = "сейчас"
                             vis_rec.update({
                                 "simId": primary_sid,
                                 "simName": sim_name,
@@ -532,13 +539,17 @@ class SimPulseHTTPServer(object):
                                 "threadId": tid,
                             })
                             scheduled_visit = parent.store.upsert_scheduled_visit(vis_rec)
-                            confirm_text = "Визит запланирован на {}".format(scheduled_visit["displayWhen"])
+                            confirm_text = (
+                                "Приглашение отправлено — ожидаем прибытия {}…".format(sim_first)
+                                if scheduled_visit.get("isImmediate")
+                                else "Визит запланирован на {}".format(scheduled_visit["displayWhen"])
+                            )
                             parent.store.append_thread_system_message(
                                 tid,
                                 confirm_text,
                                 msg_type="system_visit",
                                 visit_id=scheduled_visit["id"],
-                                visit_status="scheduled",
+                                visit_status="summoning" if scheduled_visit.get("isImmediate") else "scheduled",
                                 game_time=game_time,
                             )
                             with parent.store.lock:
@@ -601,6 +612,49 @@ class SimPulseHTTPServer(object):
                     self._send_json({"ok": True, "results": results})
                     return
 
+                if path == "/api/visit/invite":
+                    sid = str(body.get("simId") or "").strip()
+                    tid = body.get("threadId") or ("dm_" + sid)
+                    if not sid:
+                        self._send_json({"ok": False, "error": "Не указан сим для приглашения."})
+                        return
+                    target_contact = parent.bridge._find_contact_dict(sid) or {"id": sid, "name": body.get("simName") or "Сим"}
+                    sim_name = target_contact.get("name") or "Сим"
+                    sim_first = target_contact.get("firstName") or str(sim_name).split(" ")[0]
+                    clk = game.get("clock", {})
+                    cur_abs = int(clk.get("absDay", 0) or 0)
+                    cur_h = int(clk.get("hour", 12) or 12)
+                    cur_m = int(clk.get("minute", 0) or 0)
+                    vis_rec = {
+                        "simId": sid,
+                        "simName": sim_name,
+                        "simFirstName": sim_first,
+                        "simGender": target_contact.get("gender"),
+                        "threadId": tid,
+                        "destinationType": "current_lot",
+                        "locationLabel": lot_name,
+                        "dayLabel": "сегодня",
+                        "timeLabel": "{:02d}:{:02d}".format(cur_h, cur_m),
+                        "displayWhen": "сейчас",
+                        "targetAbsDay": cur_abs,
+                        "targetHour": cur_h,
+                        "targetMinute": cur_m,
+                        "targetTotalMinutes": cur_abs * 1440 + cur_h * 60 + cur_m,
+                        "isImmediate": True,
+                    }
+                    sv = parent.store.upsert_scheduled_visit(vis_rec)
+                    parent.store.append_thread_system_message(
+                        tid,
+                        "Приглашение отправлено — ожидаем прибытия {}…".format(sim_first),
+                        msg_type="system_visit",
+                        visit_id=sv["id"],
+                        visit_status="summoning",
+                        game_time=game_time,
+                    )
+                    parent._run_on_main_async(parent.bridge.poll_scheduled_visits)
+                    self._send_json({"ok": True, "visit": sv})
+                    return
+
                 if path == "/api/lot/approach":
                     targets = body.get("targets", [])
                     primary = targets[0] if targets else None
@@ -610,11 +664,21 @@ class SimPulseHTTPServer(object):
                     if not sid:
                         self._send_json({"ok": False, "status": "failed", "reasonCode": "no_target", "reasonText": "Не удалось подойти к симу: не выбран собеседник."})
                         return
-                    def _do_approach(s=sid, n=tname, g=tgender):
+                    aid = parent.bridge.reserve_approach(sid, tname, tgender)
+                    def _do_approach(s=sid, n=tname, g=tgender, a=aid):
                         parent.bridge.restore_speed_after_input()
-                        return parent.bridge.begin_approach(s, n, g)
+                        return parent.bridge.begin_approach(s, n, g, approach_id=a)
                     res = parent._run_on_main(_do_approach)
-                    self._send_json(res or {"ok": False, "status": "failed", "reasonCode": "unknown", "reasonText": "Не удалось подойти к симу: причина неизвестна."})
+                    if res is None:
+                        # Main thread is still processing the queued action — keep tracking the SAME attempt instead of returning a false error!
+                        self._send_json({
+                            "ok": True,
+                            "approachId": aid,
+                            "status": "approaching",
+                            "pendingMainThread": True,
+                        })
+                        return
+                    self._send_json(res)
                     return
 
                 if path == "/api/lot/approach/cancel":
