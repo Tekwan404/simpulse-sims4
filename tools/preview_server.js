@@ -158,6 +158,100 @@ http.createServer((req, res) => {
     state.bank.transactions.unshift(tx);
     sendJson({ ok: true, duplicate: false, tx, funds: state.game.activeSim.funds, recipientName: c.name, reaction: `Ого, спасибо огромное за перевод §${amt}! Очень выручила!` });
   });
+  if (url.startsWith('/api/sim/relations')) {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const sid = u.searchParams.get('simId') || '';
+    const active = state.game.activeSim;
+    if (!sid || sid === active.id) {
+      const links = state.game.contacts
+        .filter(c => c.isAcquaintance)
+        .map(c => ({ ...c, sharedHistory: state.diary.filter(d => (d.simIds || []).includes(c.id)).slice(0, 4), sharedRumors: [] }));
+      return sendJson({ ok: true, subject: active, links });
+    }
+    const subj = state.game.contacts.find(c => c.id === sid);
+    if (!subj) return sendJson({ ok: true, subject: { id: sid, name: 'Персонаж' }, links: [] });
+    if (!subj.isAcquaintance) {
+      return sendJson({ ok: true, subject: subj, links: [] });
+    }
+    const links = [
+      {
+        id: active.id,
+        name: active.name,
+        firstName: active.firstName,
+        accent: active.accent,
+        friendship: subj.friendship,
+        romance: subj.romance,
+        relBits: subj.relBits || ['Друзья'],
+        sentiments: [],
+        sharedHistory: state.diary.filter(d => (d.simIds || []).includes(subj.id)).slice(0, 4),
+        sharedRumors: [],
+      },
+    ];
+    return sendJson({ ok: true, subject: subj, links });
+  }
+  if (url === '/api/ai/story') return readBody(b => {
+    const t = b.targetSim || state.game.contacts[0];
+    const active = state.game.activeSim;
+    const isSelf = t.id === active.id;
+    const proposer = isSelf ? (state.game.contacts.find(c => c.isAcquaintance) || active) : t;
+    const pFirst = proposer.firstName || proposer.name.split(' ')[0];
+    sendJson({
+      ok: true,
+      moment: {
+        id: 'story_' + Date.now(),
+        proposerId: proposer.id,
+        proposerName: proposer.name,
+        proposerFirstName: pFirst,
+        recipientId: active.id,
+        recipientName: active.name,
+        recipientFirstName: active.firstName,
+        isSolo: false,
+        location: 'Домашний участок',
+        title: `Встреча с ${pFirst}`,
+        proposal: `${proposer.name} предлагает ${active.firstName} зайти сегодня домой к 19:00 на чай или договориться испечь торт вместе.`,
+        choices: [
+          { id: 'accept_visit', label: `Пригласить ${pFirst} домой сегодня в 19:00`, outcomeLabel: 'Запланирует визит на 19:00, создаст авто-план и +3 к дружбе', effectType: 'schedule_visit', visitDestination: 'home', visitHour: 19, visitMinute: 0, promiseTitle: `${pFirst} зайдёт на чай в 19:00`, friendshipDelta: 3 },
+          { id: 'make_plan', label: `Договориться испечь торт вместе с ${pFirst}`, outcomeLabel: 'Добавит отдельный план «Испечь торт вместе» и +2 к дружбе', effectType: 'create_promise', promiseTitle: `Испечь торт вместе с ${pFirst}`, friendshipDelta: 2 },
+          { id: 'decline', label: 'Вежливо перенести на другой день', outcomeLabel: 'Сохранит отказ без новых планов (-1 к дружбе)', effectType: 'decline', friendshipDelta: -1 },
+        ],
+        mode: 'fallback',
+      },
+    });
+  });
+  if (url === '/api/story/choose') return readBody(b => {
+    const ch = b.choice || {};
+    const m = b.moment || {};
+    if (ch.effectType === 'schedule_visit' || ch.effectType === 'create_promise') {
+      state.promises.unshift({
+        id: 'prm_' + Date.now(),
+        simId: m.proposerId || 'sim_1',
+        simName: m.proposerName || 'Елена Соколова',
+        actorSimId: state.game.activeSim.id,
+        actorSimName: state.game.activeSim.name,
+        title: ch.promiseTitle || ch.label || 'Совместный план',
+        status: ch.effectType === 'schedule_visit' ? 'scheduled' : 'pending',
+        gameTime: 'Вс 20:07',
+        kind: ch.effectType === 'schedule_visit' ? 'visit' : 'cooking',
+        verifyMode: ch.effectType === 'schedule_visit' ? 'auto_visit' : 'auto_activity',
+        statusDetail: ch.effectType === 'schedule_visit' ? 'Ожидает прибытия на участок (подтвердится игрой)' : 'Отмечается вручную или после готовки',
+      });
+    }
+    sendJson({
+      ok: true,
+      resultText: ch.effectType === 'schedule_visit'
+        ? 'Запланирован визит на сегодня, 19:00 · дружба +3'
+        : (ch.effectType === 'create_promise' ? `Создан план «${ch.promiseTitle || ch.label}» · дружба +2` : 'Выбор сохранён без новых планов'),
+      appliedFriendshipDelta: ch.friendshipDelta || 0,
+    });
+  });
+  if (url === '/api/promises/status') return readBody(b => {
+    const pr = state.promises.find(x => x.id === b.promiseId);
+    if (pr) {
+      pr.status = b.status || 'kept';
+      pr.statusDetail = b.status === 'kept' ? 'Отмечено выполненным вручную' : 'Отменено вручную';
+    }
+    sendJson({ ok: true, status: b.status, appliedFriendshipDelta: b.status === 'kept' ? 5 : 0 });
+  });
   if (url === '/api/settings') return readBody(b => { Object.assign(state.settings, b); sendJson({ ok: true, settings: state.settings }); });
   if (url === '/api/game/pause') return readBody(() => {
     if (savedSpeed === null) {

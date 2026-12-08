@@ -212,6 +212,39 @@ class SimPulseAI {
 
     const styleLine = STYLE_PRESETS[cfg.stylePreset] || STYLE_PRESETS.realism;
 
+    const conv = (scene && scene.conversationState) || {};
+    const loc = (scene && scene.locationContext) || {};
+    const actOut = (scene && scene.actionOutcome) || null;
+    const sentiments = Array.isArray(sim.sentiments) && sim.sentiments.length
+      ? sim.sentiments
+      : (Array.isArray(conv.sentiments) ? conv.sentiments : []);
+
+    const convBlock = [
+      conv.label ? `Тон текущего разговора в игре: ${conv.label}.` : '',
+      sentiments.length ? `Активные чувства к собеседнику: ${sentiments.join(', ')}.` : '',
+      conv.isHostileOrHurt
+        ? 'КРИТИЧЕСКИ ВАЖНО ПО СОСТОЯНИЮ: Сим сейчас обижен, зол или разговор напряжённый/обидный. НЕ притворяйся, что всё прекрасно, НЕ соглашайся радостно на объятия или флирт, и НЕ начисляй положительную дружбу/романтику (кроме искренних извинений). Можно отказаться, отстраниться или попросить извиниться.'
+        : '',
+    ].filter(Boolean).join('\n');
+
+    const spatialBlock = [
+      loc.roomKnown && loc.room
+        ? `Текущая комната прямо сейчас: ${loc.room}${Array.isArray(loc.nearbyObjects) && loc.nearbyObjects.length ? ` (рядом в комнате: ${loc.nearbyObjects.join(', ')})` : ''}.`
+        : 'Точная комната сейчас неизвестна — НЕ выдумывай название комнаты и предметы вокруг.',
+      activeSim && activeSim.activity ? `Собеседник (${activeSim.firstName || 'игрок'}) прямо сейчас делает: ${activeSim.activity}.` : '',
+      (loc.activeIsCooking || loc.targetIsCooking)
+        ? 'Игра подтверждает: симы прямо сейчас действительно готовят.'
+        : 'Игра НЕ подтверждает, что симы сейчас готовят. Если в планах есть «испечь торт» или «приготовить еду», можно вспомнить этот план и предложить пойти на кухню, но ЗАПРЕЩЕНО говорить, будто вы уже готовите/печёте прямо сейчас!',
+    ].filter(Boolean).join('\n');
+
+    const actionOutcomeBlock = actOut
+      ? (actOut.confirmed
+          ? `ПОДТВЕРЖДЁННОЕ ДЕЙСТВИЕ В ИГРЕ: действие «${actOut.action}» действительно запустилось в The Sims 4 — можешь естественно отреагировать на него.`
+          : (actOut.refused
+              ? `ОТКАЗ ОТ ДЕЙСТВИЯ: ты ОТКАЗАЛСЯ(ЛАСЬ) от «${actOut.action}» (${actOut.reasonText || 'из-за обиды или плохих отношений'}). Отрази этот отказ в реплике, НЕ пиши, что действие произошло, и ставь action:"none", friendshipDelta <= 0, romanceDelta <= 0.`
+              : `ДЕЙСТВИЕ НЕ ВЫПОЛНИЛОСЬ В ИГРЕ: попытка «${actOut.action}» не прошла в The Sims 4 (${actOut.reasonText || 'игра отклонила действие'}). НЕ пиши, что оно произошло, и НЕ записывай его в newFact.`))
+      : '';
+
     return [
       `Ты играешь роль живого персонажа The Sims 4 по имени ${sim.name || 'Сим'}.`,
       styleLine,
@@ -227,6 +260,9 @@ class SimPulseAI {
       (typeof sim.friendship === 'number')
         ? `Отношения: дружба ${sim.friendship}/100, романтика ${sim.romance ?? 0}/100${relBits ? ` (${relBits})` : ''}.`
         : `Отношения: ${sim.isAcquaintance ? 'знакомые' : 'незнакомцы (общих отношений ещё нет)'}${relBits ? ` (${relBits})` : ''}.`,
+      convBlock,
+      spatialBlock,
+      actionOutcomeBlock,
       visitContextLines ? `Актуальные планы визита:\n${visitContextLines}` : '',
       [lotName ? `Локация: ${lotName}.` : '', scene.timeOfDay ? `Время суток: ${scene.timeOfDay}.` : '', scene.nearbySims && scene.nearbySims.length ? `Рядом на участке: ${scene.nearbySims.join(', ')}.` : ''].filter(Boolean).join(' '),
       worldContext ? `Контекст мира:\n${worldContext}` : '',
@@ -286,12 +322,50 @@ class SimPulseAI {
     };
   }
 
-  _recordSideEffects(targetSim, activeSim, lotName, st) {
+  _enforceStateAndActionGuards(targetSim, userText, scene, st) {
+    const out = { ...st };
+    const conv = (scene && scene.conversationState) || {};
+    const actOut = (scene && scene.actionOutcome) || null;
+    const low = String(userText || '').toLowerCase();
+    const isApology = /извини|прости|виноват|не\s+прав/.test(low);
+    const fr = (targetSim && typeof targetSim.friendship === 'number') ? targetSim.friendship : null;
+    const moodLow = String((targetSim && targetSim.mood) || '').toLowerCase();
+    const isHurt = Boolean(conv.isHostileOrHurt) || (fr !== null && fr <= -15) || /сердит|злост|ярост/.test(moodLow);
+
+    if (isHurt && !isApology) {
+      if (out.romanceDelta > 0) out.romanceDelta = 0;
+      if (out.friendshipDelta > 0) out.friendshipDelta = 0;
+      if (out.action === 'hug' || out.action === 'flirt') out.action = 'none';
+      if (out.emotion === 'flirty' || out.emotion === 'happy') out.emotion = 'tense';
+    }
+    if (actOut && !actOut.confirmed) {
+      out.action = 'none';
+      if (out.newFact && /обнял|объяти|поцел|флирт/i.test(out.newFact)) {
+        out.newFact = '';
+      }
+      if (actOut.refused) {
+        if (out.friendshipDelta > 0) out.friendshipDelta = 0;
+        if (out.romanceDelta > 0) out.romanceDelta = 0;
+      }
+    }
+    return out;
+  }
+
+  _recordSideEffects(targetSim, activeSim, lotName, st, opts = {}) {
     if (st.newFact && targetSim && targetSim.id) {
-      this.db.addSimFact(targetSim.id, st.newFact, 'auto', 2);
+      // Never persist unconfirmed physical action facts when action failed/refused
+      const actOut = opts.actionOutcome || null;
+      const isActionClaim = /обнял|объяти|поцел/i.test(st.newFact);
+      if (!(isActionClaim && actOut && !actOut.confirmed)) {
+        this.db.addSimFact(targetSim.id, st.newFact, 'auto', 2);
+      }
     }
     if (st.promise && targetSim && targetSim.id) {
-      this.db.addPromise(targetSim.id, targetSim.name || 'Сим', st.promise);
+      this.db.addPromise(targetSim.id, targetSim.name || 'Сим', st.promise, {
+        actorSimId: activeSim && activeSim.id ? String(activeSim.id) : '',
+        actorSimName: activeSim && activeSim.name ? activeSim.name : 'Активный сим',
+        gameTime: opts.gameTime || '',
+      });
     }
     // Emit a neighborhood rumor on major emotional events
     if (targetSim && (st.romanceDelta >= 3 || st.friendshipDelta <= -4 || st.friendshipDelta >= 6)) {
@@ -396,7 +470,41 @@ class SimPulseAI {
     const g = ru.resolveGender(targetSim);
     const ag = ru.resolveGender(activeSim);
     const activeVisits = (scene && Array.isArray(scene.scheduledVisits)) ? scene.scheduledVisits : [];
+    const conv = (scene && scene.conversationState) || {};
+    const loc = (scene && scene.locationContext) || {};
+    const actOut = (scene && scene.actionOutcome) || null;
+    const fr = (targetSim && typeof targetSim.friendship === 'number') ? targetSim.friendship : null;
+    const isHurt = Boolean(conv.isHostileOrHurt) || (fr !== null && fr <= -15) || /сердит|злост|ярост/i.test(String((targetSim && targetSim.mood) || ''));
     const seed = `${targetSim && targetSim.id || ''}:${raw}`;
+
+    // 0) Hurtful/hostile state or refused physical action MUST override cheerful templates!
+    if ((actOut && actOut.refused) || (isHurt && /обним|обнят|объяти|поцелу|флирт|люблю|милая|милый/.test(low))) {
+      const opts = [
+        ru.pick(g, 'Сейчас совсем не время для объятий — мне всё ещё неприятно после нашего разговора. Давай сначала спокойно разберёмся.', 'Сейчас совсем не время для объятий — мне всё ещё неприятно после нашего разговора. Давай сначала спокойно разберёмся.', 'Сейчас не время для этого — давай сначала разберёмся.'),
+        'Отстранись, пожалуйста. После такого разговора мне сначала хочется услышать нормальные извинения.',
+      ];
+      return { text: this._pickNonRepeating(opts, recentReplies, seed), forceZeroDelta: true };
+    }
+    if (actOut && !actOut.confirmed && actOut.action) {
+      return {
+        text: 'Сейчас не получилось это сделать — давай чуть позже, когда будет удобнее.',
+        forceZeroDelta: true,
+      };
+    }
+    if (isHurt && !/извини|прости/.test(low)) {
+      const opts = [
+        ru.pick(g, 'Я всё ещё обижен. Если хочешь нормально поговорить — начни с извинений.', 'Я всё ещё обижена. Если хочешь нормально поговорить — начни с извинений.', 'Мне всё ещё неприятно после этого разговора.'),
+        'У меня сейчас нет настроения делать вид, что ничего не случилось.',
+      ];
+      return { text: this._pickNonRepeating(opts, recentReplies, seed), forceZeroDelta: true };
+    }
+
+    // 0b) Spatial awareness: if in bathroom (not cooking) and talking about baking/cake -> suggest heading to kitchen!
+    if (loc.roomKnown && /ванн/i.test(String(loc.room || '')) && !loc.activeIsCooking && !loc.targetIsCooking && /торт|испеч|готов|кухн|пирог/.test(low)) {
+      return {
+        text: 'Про торт я помню! Только мы сейчас в ванной — давай сначала перейдём на кухню, и там уже начнём готовить.',
+      };
+    }
 
     // 1) Active scheduled visit follow-up
     if (activeVisits.length && /жду|скоро|прид[её]ш|во\s+сколько|не\s+забуд|готов|где\s+ты|выходиш/.test(low)) {
@@ -595,15 +703,16 @@ class SimPulseAI {
 
     const r = await this._callChatCompletions('chat', messages, { maxTokens: 340 });
     if (r.ok && r.text) {
-      const st = this._parseStructuredReply(r.text, userText, 'phone');
-      this._recordSideEffects(targetSim, activeSim, lotName, st);
+      const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(r.text, userText, 'phone'));
+      this._recordSideEffects(targetSim, activeSim, lotName, st, { gameTime: scene.gameTime, actionOutcome: scene.actionOutcome });
       this._maybeAutoConsolidate(targetSim, activeSim);
       return { text: st.reply, ...st, mode: 'ai', model: r.model, latencyMs: r.latencyMs, prepMs };
     }
     const fbObj = this._fallbackReply(targetSim, userText, 'phone', activeSim, scene, recentReplies);
-    const st = this._parseStructuredReply(fbObj.text, userText, 'phone');
+    const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(fbObj.text, userText, 'phone'));
     if (typeof fbObj.visitAccepted === 'boolean') st.visitAccepted = fbObj.visitAccepted;
-    this._recordSideEffects(targetSim, activeSim, lotName, st);
+    if (fbObj.forceZeroDelta) { st.friendshipDelta = 0; st.romanceDelta = 0; st.action = 'none'; }
+    this._recordSideEffects(targetSim, activeSim, lotName, st, { gameTime: scene.gameTime, actionOutcome: scene.actionOutcome });
     this.db.logUsage({ endpoint: 'chat', model: 'local-fallback', mode: 'fallback', latencyMs: 1, ok: true, errorMsg: r.error || null });
     return { text: st.reply, ...st, mode: 'fallback', fallbackReason: r.error || 'fallback', latencyMs: 1, prepMs };
   }
@@ -714,15 +823,16 @@ class SimPulseAI {
     const r = await this._callChatCompletions('lot', messages, { maxTokens: 320 });
 
     if (r.ok && r.text) {
-      const st = this._parseStructuredReply(r.text, userText, 'lot');
-      this._recordSideEffects(targetSim, activeSim, lotName, st);
+      const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(r.text, userText, 'lot'));
+      this._recordSideEffects(targetSim, activeSim, lotName, st, { gameTime: scene.gameTime, actionOutcome: scene.actionOutcome });
       this._maybeAutoConsolidate(targetSim, activeSim);
       return { text: st.reply, ...st, mode: 'ai', model: r.model, latencyMs: r.latencyMs, prepMs };
     }
     const fbObj = this._fallbackReply(targetSim, userText, 'lot', activeSim, scene, recentReplies);
-    const st = this._parseStructuredReply(fbObj.text, userText, 'lot');
+    const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(fbObj.text, userText, 'lot'));
     if (typeof fbObj.visitAccepted === 'boolean') st.visitAccepted = fbObj.visitAccepted;
-    this._recordSideEffects(targetSim, activeSim, lotName, st);
+    if (fbObj.forceZeroDelta) { st.friendshipDelta = 0; st.romanceDelta = 0; st.action = 'none'; }
+    this._recordSideEffects(targetSim, activeSim, lotName, st, { gameTime: scene.gameTime, actionOutcome: scene.actionOutcome });
     this.db.logUsage({ endpoint: 'lot', model: 'local-fallback', mode: 'fallback', latencyMs: 1, ok: true, errorMsg: r.error || null });
     return { text: st.reply, ...st, mode: 'fallback', fallbackReason: r.error || 'fallback', latencyMs: 1, prepMs };
   }
@@ -839,44 +949,175 @@ class SimPulseAI {
     return fb;
   }
 
-  async generateStoryMoment({ targetSim, activeSim, lotName }) {
+  async generateStoryMoment({ targetSim, activeSim, contacts = [], lotName, gameTime = '' }) {
+    const active = activeSim || { id: 'active', name: 'Активный сим', firstName: 'Игрок' };
+    const isSelfProfile = targetSim && active && String(targetSim.id || '') === String(active.id || '');
+    const acquaintances = (Array.isArray(contacts) ? contacts : []).filter(c =>
+      c && String(c.id || '') !== String(active.id || '') && (c.isAcquaintance === true || c.hasRelationship === true)
+    );
+    let proposer = targetSim;
+    let isSolo = false;
+    if (isSelfProfile) {
+      if (acquaintances.length > 0) {
+        proposer = acquaintances[Math.floor(Math.random() * Math.min(acquaintances.length, 4))];
+      } else {
+        proposer = active;
+        isSolo = true;
+      }
+    }
+    const proposerName = (proposer && proposer.name) || 'Знакомый сим';
+    const proposerFirst = (proposer && proposer.firstName) || proposerName.split(' ')[0];
+    const recipientName = active.name || 'Активный сим';
+    const recipientFirst = active.firstName || recipientName.split(' ')[0];
+    const placeName = lotName || 'Домашний участок';
+
     const sys = [
-      this._buildSimContext(targetSim, activeSim, lotName, lotName || ''),
-      'Придумай короткую атмосферную сюжетную сцену для The Sims 4 и 3 варианта выбора игрока. Верни СТРОГО JSON: {"title":"Заголовок","prompt":"2-3 предложения сцены","choices":["Вариант 1","Вариант 2","Вариант 3"]}. Язык: русский.',
+      this._buildSimContext(proposer, active, placeName, placeName),
+      isSolo
+        ? `Это личная сюжетная идея для ${recipientName} на участке «${placeName}».`
+        : `Создай конкретный, понятный сюжетный момент, где ${proposerName} делает чёткое предложение для ${recipientName} (укажи куда/что именно предлагается). ЗАПРЕЩЕНО писать размытое «как отреагирует ваш сим» без конкретных последствий.`,
+      'Верни СТРОГО JSON без markdown: {"title":"Короткий заголовок","location":"Конкретное место","proposal":"1-2 понятных предложения: кто предлагает, кому и что именно","choices":[{"id":"accept_visit","label":"Текст выбора 1","outcomeLabel":"Что именно произойдёт (например: запланирует визит на 19:00 и +3 к дружбе)","effectType":"schedule_visit","visitDestination":"home","visitHour":19,"visitMinute":0,"promiseTitle":"Короткое название плана","friendshipDelta":3},{"id":"make_plan","label":"Текст выбора 2","outcomeLabel":"Что произойдёт (например: создаст совместный план и +2 к дружбе)","effectType":"create_promise","promiseTitle":"Короткое название плана","friendshipDelta":2},{"id":"decline","label":"Текст выбора 3","outcomeLabel":"Вежливо отказаться без новых планов (-1 к дружбе)","effectType":"decline","friendshipDelta":-1}]}. Язык: русский.',
     ].join('\n\n');
 
     const r = await this._callChatCompletions('story', [
       { role: 'system', content: sys },
-      { role: 'user', content: 'Создай сюжетный момент.' },
-    ], { maxTokens: 300, temperature: 0.9 });
+      { role: 'user', content: `Создай сюжетный момент (время: ${gameTime || 'сейчас'}).` },
+    ], { maxTokens: 420, temperature: 0.85 });
 
     let result = null;
     if (r.ok && r.text) {
       try {
         const m = r.text.match(/\{[\s\S]*\}/);
-        if (m) result = { ...JSON.parse(m[0]), mode: 'ai', model: r.model };
+        if (m) {
+          const parsed = JSON.parse(m[0]);
+          if (parsed && parsed.title && Array.isArray(parsed.choices) && parsed.choices.length >= 2) {
+            const normChoices = parsed.choices.slice(0, 3).map((ch, idx) => {
+              if (typeof ch === 'string') {
+                return {
+                  id: `ch_${idx + 1}`,
+                  label: ch,
+                  outcomeLabel: idx === 0 ? 'Создаст совместный план (+2 к дружбе)' : 'Сохранит решение в истории',
+                  effectType: idx === 0 ? 'create_promise' : 'decline',
+                  promiseTitle: idx === 0 ? `${proposerFirst}: ${ch.slice(0, 50)}` : '',
+                  friendshipDelta: idx === 0 ? 2 : 0,
+                };
+              }
+              return {
+                id: ch.id || `ch_${idx + 1}`,
+                label: String(ch.label || 'Выбрать вариант'),
+                outcomeLabel: String(ch.outcomeLabel || 'Сохранит результат в истории'),
+                effectType: ['schedule_visit', 'create_promise', 'start_chat', 'decline'].includes(ch.effectType) ? ch.effectType : 'create_promise',
+                visitDestination: ch.visitDestination === 'current_lot' ? 'current_lot' : 'home',
+                visitHour: Number.isFinite(Number(ch.visitHour)) ? Number(ch.visitHour) : 19,
+                visitMinute: Number.isFinite(Number(ch.visitMinute)) ? Number(ch.visitMinute) : 0,
+                promiseTitle: String(ch.promiseTitle || ''),
+                friendshipDelta: Math.max(-5, Math.min(6, parseInt(ch.friendshipDelta, 10) || 0)),
+              };
+            });
+            result = {
+              title: String(parsed.title),
+              location: String(parsed.location || placeName),
+              proposal: String(parsed.proposal || parsed.prompt || ''),
+              choices: normChoices,
+              mode: 'ai',
+              model: r.model,
+            };
+          }
+        }
       } catch (e) {}
     }
+
     if (!result) {
-      result = {
-        title: `Неожиданное предложение от ${targetSim.firstName || targetSim.name}`,
-        prompt: `${targetSim.name} улыбается, глядя на огни ${lotName || 'города'}, и предлагает устроить небольшое приключение уже этим вечером. Как отреагирует ваш сим?`,
+      const comeVerb = ru.pick(proposer, 'зайдёт', 'зайдёт', 'зайдёт');
+      const offerVerb = ru.pick(proposer, 'предлагает', 'предлагает', 'предлагает');
+      result = isSolo ? {
+        title: `Личный план · ${recipientFirst}`,
+        location: placeName,
+        proposal: `${recipientFirst} решает, чем заняться дальше на участке «${placeName}» и какую цель поставить на сегодня.`,
         choices: [
-          'С радостью согласиться и отправиться прямо сейчас',
-          'Предложить позвать ещё пару друзей для компании',
-          'Мягко перенести встречу на выходные',
+          {
+            id: 'solo_cook',
+            label: 'Приготовить особенное блюдо дома',
+            outcomeLabel: 'Добавит план «Приготовить особенное блюдо» в «Обещания и планы»',
+            effectType: 'create_promise',
+            promiseTitle: 'Приготовить особенное блюдо дома',
+            friendshipDelta: 0,
+          },
+          {
+            id: 'solo_walk',
+            label: 'Выйти прогуляться и завести новые знакомства',
+            outcomeLabel: 'Добавит план «Познакомиться с соседями»',
+            effectType: 'create_promise',
+            promiseTitle: 'Познакомиться с соседями',
+            friendshipDelta: 0,
+          },
+          {
+            id: 'solo_rest',
+            label: 'Просто отдохнуть без обязательств',
+            outcomeLabel: 'Закроет карточку без новых планов',
+            effectType: 'decline',
+            friendshipDelta: 0,
+          },
+        ],
+        mode: 'fallback',
+      } : {
+        title: `Встреча с ${proposerFirst}`,
+        location: 'Домашний участок',
+        proposal: `${proposerName} ${offerVerb} ${recipientFirst} увидеться сегодня вечером дома: зайти в гости к 19:00 на чай или договориться вместе приготовить ужин.`,
+        choices: [
+          {
+            id: 'accept_visit',
+            label: `Пригласить ${proposerFirst} домой сегодня в 19:00`,
+            outcomeLabel: `Запланирует реальный визит на 19:00, создаст авто-план и +3 к дружбе`,
+            effectType: 'schedule_visit',
+            visitDestination: 'home',
+            visitHour: 19,
+            visitMinute: 0,
+            promiseTitle: `${proposerFirst} ${comeVerb} в гости к 19:00`,
+            friendshipDelta: 3,
+          },
+          {
+            id: 'make_cooking_plan',
+            label: `Договориться приготовить ужин вместе с ${proposerFirst}`,
+            outcomeLabel: 'Добавит отдельный план «Приготовить ужин вместе» и +2 к дружбе',
+            effectType: 'create_promise',
+            promiseTitle: `Приготовить ужин вместе с ${proposerFirst}`,
+            friendshipDelta: 2,
+          },
+          {
+            id: 'decline',
+            label: 'Вежливо перенести встречу на другой день',
+            outcomeLabel: 'Сохранит ответ без создания визита (-1 к дружбе)',
+            effectType: 'decline',
+            friendshipDelta: -1,
+          },
         ],
         mode: 'fallback',
       };
     }
-    return this.db.saveStoryMoment({
-      simId: targetSim.id,
-      simName: targetSim.name,
+
+    const saved = this.db.saveStoryMoment({
+      simId: (proposer && proposer.id) || (targetSim && targetSim.id) || '',
+      simName: proposerName,
       title: result.title,
-      prompt: result.prompt,
+      prompt: result.proposal,
       choices: result.choices,
       mode: result.mode,
     });
+    return {
+      ...saved,
+      proposerId: String((proposer && proposer.id) || ''),
+      proposerName,
+      proposerFirstName: proposerFirst,
+      proposerGender: (proposer && proposer.gender) || null,
+      recipientId: String(active.id || ''),
+      recipientName,
+      recipientFirstName: recipientFirst,
+      isSolo,
+      location: result.location,
+      proposal: result.proposal,
+      choices: result.choices,
+    };
   }
 
   async summarizeRelationship({ targetSim, activeSim, diaryEntries = [] }) {

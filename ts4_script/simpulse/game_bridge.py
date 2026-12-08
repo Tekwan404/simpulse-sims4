@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 import threading
 import time
 
@@ -64,6 +65,7 @@ class GameBridge(object):
         self._last_visit_poll = 0.0
         self._visit_test_summon_hook = None
         self._visit_observers = {}
+        self._visit_status_callback = None
         self._cached_snapshot = self._demo_snapshot()
 
     def _demo_snapshot(self):
@@ -851,32 +853,595 @@ class GameBridge(object):
         except Exception:
             return {"ok": False}
 
+    def set_visit_status_callback(self, cb):
+        self._visit_status_callback = cb
+
     def apply_relationship_delta(self, sim_id, friendship_delta=0, romance_delta=0):
-        """Applies real friendship/romance deltas in The Sims 4 relationship tracker."""
-        if not IN_TS4 or (not friendship_delta and not romance_delta):
-            return {"ok": True, "applied": False}
+        """Applies real friendship/romance deltas in TS4 and verifies actual before/after track changes."""
+        req_f = int(friendship_delta or 0)
+        req_r = int(romance_delta or 0)
+        if not req_f and not req_r:
+            return {
+                "ok": True,
+                "applied": False,
+                "appliedFriendshipDelta": 0,
+                "appliedRomanceDelta": 0,
+                "friendshipAfter": None,
+                "romanceAfter": None,
+            }
+        if not IN_TS4:
+            return {
+                "ok": True,
+                "applied": True,
+                "demo": True,
+                "appliedFriendshipDelta": req_f,
+                "appliedRomanceDelta": req_r,
+                "friendshipAfter": None,
+                "romanceAfter": None,
+            }
         try:
             client = services.client_manager().get_first_client()
             if client is None or client.active_sim_info is None:
-                return {"ok": False}
+                return {"ok": False, "applied": False, "appliedFriendshipDelta": 0, "appliedRomanceDelta": 0}
             active_info = client.active_sim_info
             target_id = int(sim_id)
             rt = active_info.relationship_tracker
             rel = rt.get_relationship(target_id) if hasattr(rt, "get_relationship") else None
+            if rel is None and hasattr(services, "relationship_service"):
+                try:
+                    rel = services.relationship_service().find_relationship(active_info.sim_id, target_id)
+                except Exception:
+                    rel = None
             if rel is None:
-                return {"ok": False}
-            applied = False
-            for tr in rel.relationship_track_tracker:
-                tname = getattr(tr, "__name__", "").lower()
-                if friendship_delta and "friendship" in tname:
-                    rt.add_relationship_score(target_id, float(friendship_delta), type(tr))
-                    applied = True
-                elif romance_delta and "romance" in tname:
-                    rt.add_relationship_score(target_id, float(romance_delta), type(tr))
-                    applied = True
-            return {"ok": True, "applied": applied}
+                return {"ok": False, "applied": False, "appliedFriendshipDelta": 0, "appliedRomanceDelta": 0}
+
+            def _read_tracks(r_obj):
+                f_val = None
+                r_val = None
+                f_type = None
+                r_type = None
+                tracker = getattr(r_obj, "relationship_track_tracker", None)
+                if tracker is not None:
+                    for tr in tracker:
+                        tname = getattr(tr, "__name__", type(tr).__name__).lower()
+                        try:
+                            val = float(tr.get_value())
+                        except Exception:
+                            continue
+                        if "friendship" in tname and f_type is None:
+                            f_val = val
+                            f_type = type(tr)
+                        elif "romance" in tname and r_type is None:
+                            r_val = val
+                            r_type = type(tr)
+                return f_val, r_val, f_type, r_type
+
+            f_before, r_before, f_type, r_type = _read_tracks(rel)
+            if req_f and f_type is not None:
+                rt.add_relationship_score(target_id, float(req_f), f_type)
+            if req_r and r_type is not None:
+                rt.add_relationship_score(target_id, float(req_r), r_type)
+
+            f_after, r_after, _, _ = _read_tracks(rel)
+            applied_f = int(round(f_after - f_before)) if (req_f and f_before is not None and f_after is not None) else 0
+            applied_r = int(round(r_after - r_before)) if (req_r and r_before is not None and r_after is not None) else 0
+            applied = bool(applied_f != 0 or applied_r != 0)
+            return {
+                "ok": True,
+                "applied": applied,
+                "appliedFriendshipDelta": applied_f,
+                "appliedRomanceDelta": applied_r,
+                "friendshipAfter": int(round(f_after)) if f_after is not None else None,
+                "romanceAfter": int(round(r_after)) if r_after is not None else None,
+            }
+        except Exception as exc:
+            self.log_diagnostic("relationship", "apply_delta", "exception", str(exc), "Не удалось применить изменение отношений", {"simId": str(sim_id)})
+            return {"ok": False, "applied": False, "appliedFriendshipDelta": 0, "appliedRomanceDelta": 0}
+
+    def _read_sim_sentiments(self, rel, sim_id=None):
+        """Extracts human-readable Russian sentiments from a TS4 Relationship object."""
+        out = []
+        if rel is None:
+            return out
+        sentiment_map = [
+            ("furious", "Ярость на собеседника", True),
+            ("bitter", "Горечь / обида", True),
+            ("hurt", "Обида", True),
+            ("grudge", "Злопамятность", True),
+            ("guilty", "Чувство вины", False),
+            ("festering", "Затаённая обида", True),
+            ("awkward", "Неловкость", True),
+            ("enamored", "Влюблённость", False),
+            ("adoring", "Обожание", False),
+            ("close", "Близость", False),
+            ("happy", "Тёплое воспоминание", False),
+            ("motivating", "Вдохновение", False),
+        ]
+        raw_names = []
+        try:
+            for attr in ("sentiment_track_tracker", "get_all_bits", "get_bits"):
+                obj = getattr(rel, attr, None)
+                if obj is None:
+                    continue
+                items = obj() if callable(obj) else obj
+                for it in (items or []):
+                    nm = getattr(it, "__name__", type(it).__name__ if not isinstance(it, str) else it).lower()
+                    if "sentiment" in nm or any(k in nm for k, _, _ in sentiment_map):
+                        raw_names.append(nm)
         except Exception:
-            return {"ok": False}
+            pass
+        seen = set()
+        for nm in raw_names:
+            for key, label, _ in sentiment_map:
+                if key in nm and label not in seen:
+                    seen.add(label)
+                    out.append(label)
+        return out[:5]
+
+    def _read_conversation_state(self, active_sim, target_inst, active_info, target_info, rel_data=None):
+        """Reads live TS4 conversation tone (e.g. Обидный разговор, Напряжённый разговор) and hostility/hurt signals."""
+        rel_data = rel_data or {}
+        tone = "neutral"
+        label = "Обычный разговор"
+        sentiments = list(rel_data.get("sentiments") or [])
+        hurt_signals = []
+
+        # 1) Check negative relationship bits & numeric friendship
+        fr = rel_data.get("friendship")
+        if isinstance(fr, (int, float)) and fr <= -15:
+            hurt_signals.append("negative_friendship")
+        for b in (rel_data.get("relBits") or []):
+            bl = str(b or "").lower()
+            if any(k in bl for k in ("враг", "неприязн", "обид", "конфликт", "enemy", "despised", "disliked")):
+                hurt_signals.append("negative_bit")
+
+        for s in sentiments:
+            sl = str(s or "").lower()
+            if any(k in sl for k in ("обид", "ярост", "гореч", "злопамят", "неловк")):
+                hurt_signals.append("negative_sentiment")
+
+        # 2) Inspect TS4 social group / buffs / conversation state
+        if IN_TS4 and active_sim is not None:
+            raw_tokens = []
+            try:
+                if hasattr(active_sim, "get_groups_for_sim_gen"):
+                    for g in active_sim.get_groups_for_sim_gen():
+                        if target_inst is not None and target_inst not in g:
+                            continue
+                        for attr in ("get_conversation_state", "conversation_state", "_conversation_state", "state"):
+                            v = getattr(g, attr, None)
+                            if callable(v):
+                                try:
+                                    v = v()
+                                except Exception:
+                                    v = None
+                            if v is not None:
+                                raw_tokens.append(str(v).lower())
+            except Exception:
+                pass
+            for si_obj in (target_info, active_info):
+                if si_obj is None:
+                    continue
+                try:
+                    for buff in (getattr(si_obj, "get_active_buff_types", lambda: [])() or []):
+                        bn = getattr(buff, "__name__", str(buff)).lower()
+                        if any(k in bn for k in ("social", "conversation", "hurt", "offend", "awkward", "embarrass", "angry", "furious", "mean", "insult", "flirt", "pleasant")):
+                            raw_tokens.append(bn)
+                except Exception:
+                    pass
+            joined = " ".join(raw_tokens)
+            if any(k in joined for k in ("hurtful", "offend", "insult", "hostile", "furious", "mean_social", "bad_conversation")):
+                tone = "hurtful"
+                label = "Обидный разговор"
+                hurt_signals.append("ts4_hurtful_conversation")
+            elif any(k in joined for k in ("awkward", "embarrass")):
+                tone = "awkward"
+                label = "Неловкий разговор"
+                hurt_signals.append("ts4_awkward_conversation")
+            elif any(k in joined for k in ("tense", "unpleasant", "angry")):
+                tone = "tense"
+                label = "Напряжённый разговор"
+                hurt_signals.append("ts4_tense_conversation")
+            elif any(k in joined for k in ("flirty", "steamy", "romantic")):
+                tone = "flirty"
+                label = "Кокетливый разговор"
+            elif any(k in joined for k in ("pleasant", "cheerful", "friendly")):
+                tone = "pleasant"
+                label = "Приятный разговор"
+
+        # 3) Mood of target Sim
+        if target_info is not None:
+            try:
+                t_mood, _ = self._translate_mood(target_info)
+                if t_mood in ("Сердитость", "Напряжение", "Грусть", "Смущение"):
+                    hurt_signals.append("negative_mood:" + t_mood)
+                    if tone == "neutral":
+                        tone = "hurtful" if t_mood == "Сердитость" else "tense"
+                        label = "Обидный разговор" if t_mood == "Сердитость" else "Напряжённый разговор"
+            except Exception:
+                pass
+
+        is_hostile_or_hurt = bool(
+            tone in ("hurtful", "tense", "awkward")
+            or any(s in hurt_signals for s in ("negative_friendship", "negative_bit", "negative_sentiment", "ts4_hurtful_conversation", "ts4_tense_conversation"))
+        )
+        if is_hostile_or_hurt and tone == "neutral":
+            tone = "hurtful"
+            label = "Обидный разговор"
+
+        return {
+            "tone": tone,
+            "label": label,
+            "sentiments": sentiments,
+            "isHostileOrHurt": is_hostile_or_hurt,
+            "signals": hurt_signals,
+        }
+
+    def _is_sim_cooking(self, sim_inst):
+        """Returns True ONLY if the Sim currently has an active cooking/baking interaction in TS4."""
+        if not IN_TS4 or sim_inst is None:
+            return False
+        cooking_keys = ("cook", "bake", "stove", "oven", "grill", "mix", "cake", "food_prep", "preparefood", "fridge_cook")
+        try:
+            for si in self._collect_sim_interactions(sim_inst):
+                if getattr(si, "is_finishing", False) or getattr(si, "finishing", False):
+                    continue
+                sname = getattr(si, "__name__", "").lower()
+                aname = getattr(getattr(si, "affordance", None), "__name__", "").lower()
+                if any(k in sname or k in aname for k in cooking_keys):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _detect_room_and_objects(self, active_sim, target_inst=None):
+        """Detects exact current room & nearby objects from TS4 without ever inventing a room when unknown."""
+        out = {
+            "room": "",
+            "roomKnown": False,
+            "isOutside": False,
+            "nearbyObjects": [],
+            "activeIsCooking": False,
+            "targetIsCooking": False,
+        }
+        if not IN_TS4:
+            return out
+
+        ref_sim = active_sim or target_inst
+        if ref_sim is None:
+            return out
+
+        out["activeIsCooking"] = self._is_sim_cooking(active_sim)
+        out["targetIsCooking"] = self._is_sim_cooking(target_inst)
+
+        try:
+            if getattr(ref_sim, "is_outside", False):
+                out["room"] = "на улице / во дворе"
+                out["roomKnown"] = True
+                out["isOutside"] = True
+        except Exception:
+            pass
+
+        room_id = None
+        try:
+            import build_buy
+            zone = services.current_zone()
+            rs = getattr(ref_sim, "routing_surface", None)
+            level = getattr(rs, "secondary_id", 0) if rs is not None else 0
+            if zone is not None and hasattr(build_buy, "get_room_id"):
+                room_id = build_buy.get_room_id(zone.id, ref_sim.position, level)
+                if room_id == 0 and not out["roomKnown"]:
+                    out["room"] = "на улице / во дворе"
+                    out["roomKnown"] = True
+                    out["isOutside"] = True
+        except Exception:
+            room_id = None
+
+        if out["isOutside"]:
+            return out
+
+        obj_translate = [
+            ("toilet", "унитаз"),
+            ("bathtub", "ванна"),
+            ("shower", "душ"),
+            ("mirror", "зеркало"),
+            ("sink", "раковина"),
+            ("stove", "плита"),
+            ("oven", "духовка"),
+            ("fridge", "холодильник"),
+            ("refrigerator", "холодильник"),
+            ("microwave", "микроволновка"),
+            ("counter", "кухонная тумба"),
+            ("bed", "кровать"),
+            ("sofa", "диван"),
+            ("couch", "диван"),
+            ("television", "телевизор"),
+            ("tv", "телевизор"),
+            ("fireplace", "камин"),
+            ("computer", "компьютер"),
+            ("desk", "письменный стол"),
+            ("bookshelf", "книжный шкаф"),
+            ("diningtable", "обеденный стол"),
+            ("tabledining", "обеденный стол"),
+        ]
+        found_keys = set()
+        found_labels = []
+        try:
+            import build_buy
+            zone = services.current_zone()
+            obj_mgr = services.object_manager() if hasattr(services, "object_manager") else None
+            if obj_mgr is not None and hasattr(ref_sim, "position"):
+                sp = ref_sim.position
+                for obj in obj_mgr.valid_objects():
+                    try:
+                        if getattr(obj, "is_sim", False):
+                            continue
+                        op = getattr(obj, "position", None)
+                        if op is None:
+                            continue
+                        if abs(float(op.y - sp.y)) > 2.2:
+                            continue
+                        dist = math.hypot(float(op.x - sp.x), float(op.z - sp.z))
+                        if dist > 8.5:
+                            continue
+                        if room_id is not None and zone is not None and hasattr(build_buy, "get_room_id"):
+                            ors = getattr(obj, "routing_surface", None)
+                            olevel = getattr(ors, "secondary_id", 0) if ors is not None else 0
+                            if build_buy.get_room_id(zone.id, op, olevel) != room_id:
+                                continue
+                        elif dist > 4.0:
+                            continue
+                        dname = getattr(getattr(obj, "definition", None), "name", "") or getattr(obj, "__name__", "")
+                        low = str(dname).lower()
+                        for key, ru_lbl in obj_translate:
+                            if key in low:
+                                found_keys.add(key)
+                                if ru_lbl not in found_labels and len(found_labels) < 5:
+                                    found_labels.append(ru_lbl)
+                                break
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+        out["nearbyObjects"] = found_labels
+        if found_keys.intersection({"toilet", "bathtub", "shower"}):
+            out["room"] = "ванная комната"
+            out["roomKnown"] = True
+        elif found_keys.intersection({"stove", "oven", "fridge", "refrigerator"}):
+            out["room"] = "кухня"
+            out["roomKnown"] = True
+        elif "bed" in found_keys:
+            out["room"] = "спальня"
+            out["roomKnown"] = True
+        elif found_keys.intersection({"sofa", "couch", "television", "fireplace"}):
+            out["room"] = "гостиная"
+            out["roomKnown"] = True
+        elif found_keys.intersection({"desk", "computer", "bookshelf"}):
+            out["room"] = "кабинет"
+            out["roomKnown"] = True
+        return out
+
+    def detect_requested_action(self, text):
+        """Detects explicit physical interaction requests from player text (e.g. 'Давай обнимемся' -> 'hug')."""
+        low = str(text or "").lower().strip()
+        if not low:
+            return None
+        if re.search(r"обним\w*|обнят\w*|объяти\w*|давай\s+обним|можно\s+тебя\s+обня", low):
+            return "hug"
+        if re.search(r"поцелу\w*|флирту\w*|давай\s+поцел", low):
+            return "flirt"
+        if re.search(r"расскажи\s+анекдот|пошути\b", low):
+            return "joke"
+        return None
+
+    def get_live_dialogue_context(self, sim_id):
+        """Fetches fresh TS4 mood, relationships, sentiments, conversation tone, and room/activity before a reply."""
+        sid = str(sim_id or "").strip()
+        if not IN_TS4:
+            snap = self.get_snapshot()
+            contact = self._find_contact_dict(sid) or {}
+            fr = contact.get("friendship")
+            is_hurt = bool(isinstance(fr, (int, float)) and fr <= -15)
+            return {
+                "targetSim": dict(contact),
+                "activeSim": dict(snap.get("activeSim") or {}),
+                "conversationState": {
+                    "tone": "hurtful" if is_hurt else "neutral",
+                    "label": "Обидный разговор" if is_hurt else "Обычный разговор",
+                    "sentiments": list(contact.get("sentiments") or []),
+                    "isHostileOrHurt": is_hurt,
+                },
+                "locationContext": {
+                    "room": "",
+                    "roomKnown": False,
+                    "isOutside": False,
+                    "nearbyObjects": [],
+                    "activeIsCooking": False,
+                    "targetIsCooking": False,
+                },
+            }
+        try:
+            client = services.client_manager().get_first_client()
+            if client is None or client.active_sim_info is None:
+                return {}
+            active_sim = client.active_sim
+            active_info = client.active_sim_info
+            target_info = services.sim_info_manager().get(int(sid)) if sid.isdigit() else None
+            target_inst = target_info.get_sim_instance() if (target_info is not None and hasattr(target_info, "get_sim_instance")) else self._find_sim_instance(sid)
+
+            a_mood, _ = self._translate_mood(active_info)
+            active_patch = {
+                "id": str(active_info.sim_id),
+                "name": "{} {}".format(active_info.first_name, active_info.last_name).strip(),
+                "firstName": active_info.first_name or "Сим",
+                "gender": "female" if getattr(active_info, "is_female", False) else "male",
+                "mood": a_mood,
+                "activity": self._get_activity(active_sim),
+            }
+            target_patch = {}
+            rel_data = {}
+            if target_info is not None:
+                t_mood, _ = self._translate_mood(target_info)
+                rel_data = self._read_sim_relationship(active_info, target_info)
+                rel_obj = None
+                try:
+                    rel_obj = active_info.relationship_tracker.get_relationship(target_info.sim_id)
+                except Exception:
+                    rel_obj = None
+                sentiments = self._read_sim_sentiments(rel_obj, target_info.sim_id)
+                rel_data["sentiments"] = sentiments
+                target_patch = {
+                    "id": str(target_info.sim_id),
+                    "name": "{} {}".format(target_info.first_name, target_info.last_name).strip(),
+                    "firstName": target_info.first_name or "Сим",
+                    "gender": "female" if getattr(target_info, "is_female", False) else "male",
+                    "mood": t_mood,
+                    "activity": self._get_activity(target_inst),
+                    "onLot": self._is_sim_on_active_lot(target_info),
+                    "isAcquaintance": rel_data["isAcquaintance"],
+                    "hasRelationship": rel_data["hasRelationship"],
+                    "friendship": rel_data["friendship"],
+                    "romance": rel_data["romance"],
+                    "relBits": rel_data["relBits"],
+                    "sentiments": sentiments,
+                    "traits": self._get_traits(target_info),
+                }
+            conv_state = self._read_conversation_state(active_sim, target_inst, active_info, target_info, rel_data)
+            loc_ctx = self._detect_room_and_objects(active_sim, target_inst)
+            return {
+                "targetSim": target_patch,
+                "activeSim": active_patch,
+                "conversationState": conv_state,
+                "locationContext": loc_ctx,
+            }
+        except Exception as exc:
+            self.log_diagnostic("context", "get_live_dialogue_context", "exception", str(exc), "Ошибка чтения контекста сима", {"simId": sid})
+            return {}
+
+    def get_sim_relationships(self, sim_id):
+        """Reads REAL TS4 relationships specifically for the opened profile's sim_id (never another Sim's contacts!)."""
+        sid = str(sim_id or "").strip()
+        if not IN_TS4:
+            snap = self.get_snapshot()
+            active = snap.get("activeSim") or {}
+            contacts = snap.get("contacts") or []
+            if not sid or sid == str(active.get("id", "")):
+                links = [c for c in contacts if c.get("isAcquaintance") or c.get("hasRelationship")]
+                return {"ok": True, "subject": active, "links": links}
+            subj = next((c for c in contacts if str(c.get("id", "")) == sid), None)
+            if subj is None:
+                return {"ok": True, "subject": {"id": sid, "name": "Персонаж"}, "links": []}
+            # In demo mode, return realistic links for that specific Sim (e.g. connection back to activeSim)
+            demo_links = []
+            if subj.get("isAcquaintance") or subj.get("hasRelationship"):
+                demo_links.append({
+                    "id": str(active.get("id", "demo_active")),
+                    "name": active.get("name", "София Морозова"),
+                    "firstName": active.get("firstName", "София"),
+                    "gender": active.get("gender", "female"),
+                    "accent": active.get("accent", "#5b8def"),
+                    "mood": active.get("mood", "Вдохновение"),
+                    "isAcquaintance": True,
+                    "hasRelationship": True,
+                    "friendship": subj.get("friendship"),
+                    "romance": subj.get("romance"),
+                    "relBits": list(subj.get("relBits") or []),
+                    "sentiments": list(subj.get("sentiments") or []),
+                })
+            return {"ok": True, "subject": subj, "links": demo_links}
+
+        try:
+            sim_mgr = services.sim_info_manager()
+            if sim_mgr is None or not sid.isdigit():
+                return {"ok": False, "subject": {"id": sid, "name": "Персонаж"}, "links": []}
+            subject_info = sim_mgr.get(int(sid))
+            if subject_info is None:
+                return {"ok": False, "subject": {"id": sid, "name": "Персонаж"}, "links": []}
+
+            subj_name = "{} {}".format(subject_info.first_name, subject_info.last_name).strip() or "Сим"
+            subj_mood, _ = self._translate_mood(subject_info)
+            subject_dict = {
+                "id": str(subject_info.sim_id),
+                "name": subj_name,
+                "firstName": subject_info.first_name or subj_name.split(" ")[0],
+                "gender": "female" if getattr(subject_info, "is_female", False) else "male",
+                "mood": subj_mood,
+                "accent": self._sim_accent(str(subject_info.sim_id)),
+            }
+
+            links = []
+            seen = {str(subject_info.sim_id)}
+            rel_tracker = getattr(subject_info, "relationship_tracker", None)
+            rels_iter = list(rel_tracker) if rel_tracker is not None else []
+            for rel in rels_iter:
+                try:
+                    other_id = rel.get_other_sim_id(subject_info.sim_id)
+                    osid = str(other_id)
+                    if osid in seen:
+                        continue
+                    other_info = sim_mgr.get(other_id)
+                    if other_info is None or getattr(other_info, "is_baby", False):
+                        continue
+                    rel_data = self._read_sim_relationship(subject_info, other_info)
+                    if not rel_data["isAcquaintance"]:
+                        continue
+                    seen.add(osid)
+                    oname = "{} {}".format(other_info.first_name, other_info.last_name).strip() or "Сим"
+                    omood, _ = self._translate_mood(other_info)
+                    sentiments = self._read_sim_sentiments(rel, other_id)
+                    links.append({
+                        "id": osid,
+                        "name": oname,
+                        "firstName": other_info.first_name or oname.split(" ")[0],
+                        "gender": "female" if getattr(other_info, "is_female", False) else "male",
+                        "mood": omood,
+                        "accent": self._sim_accent(osid),
+                        "isAcquaintance": True,
+                        "hasRelationship": True,
+                        "friendship": rel_data["friendship"],
+                        "romance": rel_data["romance"],
+                        "relBits": rel_data["relBits"],
+                        "sentiments": sentiments,
+                    })
+                except Exception:
+                    continue
+
+            links.sort(key=lambda c: abs(c.get("friendship") or 0) + abs(c.get("romance") or 0), reverse=True)
+            return {"ok": True, "subject": subject_dict, "links": links[:24]}
+        except Exception as exc:
+            self.log_diagnostic("relations", "get_sim_relationships", "exception", str(exc), "Ошибка чтения связей сима", {"simId": sid})
+            return {"ok": False, "subject": {"id": sid, "name": "Персонаж"}, "links": []}
+
+    def check_auto_activity_promises(self, pending_promises):
+        """Checks pending auto-verifiable activity promises (e.g. cooking/baking together) against live TS4 state."""
+        confirmed_ids = []
+        if not IN_TS4 or not pending_promises:
+            return confirmed_ids
+        try:
+            client = services.client_manager().get_first_client()
+            if client is None or client.active_sim is None:
+                return confirmed_ids
+            active_sim = client.active_sim
+            active_cooking = self._is_sim_cooking(active_sim)
+            for pr in pending_promises:
+                if not isinstance(pr, dict) or pr.get("status") != "pending":
+                    continue
+                kind = str(pr.get("kind") or "").lower()
+                if kind != "cooking":
+                    continue
+                sid = str(pr.get("simId") or "").strip()
+                if not sid.isdigit():
+                    continue
+                target_info = services.sim_info_manager().get(int(sid))
+                if target_info is None or not self._is_sim_on_active_lot(target_info):
+                    continue
+                target_inst = target_info.get_sim_instance() if hasattr(target_info, "get_sim_instance") else None
+                if active_cooking or self._is_sim_cooking(target_inst):
+                    confirmed_ids.append(pr["id"])
+        except Exception:
+            pass
+        return confirmed_ids
 
     def _find_sim_instance(self, sim_id):
         if not IN_TS4 or sim_id is None:
@@ -2232,14 +2797,35 @@ class GameBridge(object):
         """Pushes a friendly chat/approach interaction so both Sims walk together and stay in conversation."""
         return self.ensure_sims_chatting(sim_id, force=True)
 
-    def execute_sim_action(self, sim_id, action_name):
-        """Executes a real in-game Sims 4 social mixer/super interaction chosen by AI via AffordanceObjectPair."""
+    def execute_sim_action(self, sim_id, action_name, conversation_state=None, target_rel=None):
+        """Attempts a real TS4 social interaction via test_and_execute and returns whether the game truly confirmed it."""
         if not action_name or action_name == "none":
-            return self.ensure_sims_chatting(sim_id, force=False)
-        if not IN_TS4:
-            return {"ok": True, "executed": True, "action": action_name, "demo": True}
+            return {"ok": True, "executed": False, "confirmed": False, "action": "none"}
         if action_name == "come_closer":
-            return self.ensure_sims_chatting(sim_id, force=True)
+            r = self.ensure_sims_chatting(sim_id, force=True)
+            return {**(r or {}), "confirmed": bool(r and r.get("ok")), "action": "come_closer"}
+
+        # Relationship / hurtful conversation refusal guard for affectionate actions
+        conv = conversation_state or {}
+        rel = target_rel or {}
+        fr = rel.get("friendship")
+        is_hurt = bool(conv.get("isHostileOrHurt")) or (isinstance(fr, (int, float)) and fr <= -15)
+        if action_name in ("hug", "flirt") and is_hurt:
+            reason_txt = "персонаж отказался из-за напряжённого или обидного разговора"
+            self.log_diagnostic("action", action_name, "sim_refused_relationship", "hurtful_or_negative_rel", reason_txt, {"simId": str(sim_id), "friendship": fr})
+            return {
+                "ok": False,
+                "executed": False,
+                "confirmed": False,
+                "refused": True,
+                "action": action_name,
+                "reasonCode": "sim_refused_relationship",
+                "reasonText": reason_txt,
+            }
+
+        if not IN_TS4:
+            return {"ok": True, "executed": True, "confirmed": True, "refused": False, "action": action_name, "demo": True}
+
         try:
             import sims4.resources
             from interactions.aop import AffordanceObjectPair
@@ -2249,11 +2835,11 @@ class GameBridge(object):
 
             client = services.client_manager().get_first_client()
             if client is None or client.active_sim is None:
-                return {"ok": False}
+                return {"ok": False, "executed": False, "confirmed": False, "refused": False, "action": action_name, "reasonCode": "no_active_sim", "reasonText": "активный сим недоступен"}
             active_sim = client.active_sim
             target_inst = self._find_sim_instance(sim_id)
             if target_inst is None:
-                return {"ok": False, "left": True}
+                return {"ok": False, "left": True, "executed": False, "confirmed": False, "refused": False, "action": action_name, "reasonCode": "target_left_lot", "reasonText": "собеседник не на участке"}
 
             resolved = self._resolve_social_affordances()
             chat_aff = resolved.get("chat")
@@ -2279,15 +2865,15 @@ class GameBridge(object):
                         else:
                             source_si = self._find_active_chat_si(actor, recipient)
                             aop = AffordanceObjectPair(aff, recipient, chat_aff, source_si)
+                            # STRICT: respect TS4's test_and_execute (never bypass failed tests!)
                             res = aop.test_and_execute(ctx)
-                            if not bool(res):
-                                res = aop.execute(ctx)
                         if bool(res):
                             self._last_action_debug = {
                                 "action": action_name,
                                 "affordance": aff_name,
                                 "actor": getattr(actor, "first_name", ""),
                                 "ok": True,
+                                "confirmed": True,
                             }
                             t_contact = self._find_contact_dict(sim_id) or {
                                 "id": str(sim_id),
@@ -2303,22 +2889,35 @@ class GameBridge(object):
                                     act_line,
                                     sim_id=sim_id,
                                 )
-                            return {"ok": True, "executed": True, "action": action_name, "affordanceName": aff_name}
+                            return {"ok": True, "executed": True, "confirmed": True, "refused": False, "action": action_name, "affordanceName": aff_name}
+                        else:
+                            tr = getattr(res, "test_result", None)
+                            if tr is not None:
+                                last_err = str(getattr(tr, "reason", "") or tr)
                     except Exception as exc:
                         last_err = str(exc)
 
-            # Fallback: at minimum ensure both Sims are chatting face-to-face
-            chat_res = self.ensure_sims_chatting(sim_id, force=True)
+            reason_txt = "игра не смогла выполнить это взаимодействие прямо сейчас"
+            self.log_diagnostic("action", action_name, "game_rejected", last_err or "test_and_execute_false", reason_txt, {"simId": str(sim_id), "candidates": len(cands)})
             self._last_action_debug = {
                 "action": action_name,
-                "fallbackChat": bool(chat_res.get("ok")),
+                "confirmed": False,
                 "candidatesTried": len(cands),
                 "error": last_err,
             }
-            return {"ok": bool(chat_res.get("ok")), "executed": False, "fallback": "sim_Chat", "action": action_name}
+            return {
+                "ok": False,
+                "executed": False,
+                "confirmed": False,
+                "refused": False,
+                "action": action_name,
+                "reasonCode": "game_rejected",
+                "reasonText": reason_txt,
+            }
         except Exception as exc:
             self._last_action_debug = {"action": action_name, "error": str(exc)}
-            return {"ok": False}
+            self.log_diagnostic("action", action_name, "exception", str(exc), "Сбой запуска взаимодействия", {"simId": str(sim_id)})
+            return {"ok": False, "executed": False, "confirmed": False, "refused": False, "action": action_name, "reasonCode": "exception", "reasonText": "сбой запуска действия в игре"}
 
     def apply_emotion_buff(self, sim_id, emotion):
         """Applies a subtle Base Game emotion buff to the target Sim matching AI's detected emotion."""
@@ -2897,6 +3496,11 @@ class GameBridge(object):
                         sim_id=sm["id"],
                     )
                     self.store.push_event("toast", {"title": "Визит начался", "body": msg_txt})
+                    if callable(self._visit_status_callback):
+                        try:
+                            self._visit_status_callback(visit_rec["id"], "arrived", "Подтверждено игрой · {} {} на участок".format(sm["firstName"], arr_verb))
+                        except Exception:
+                            pass
 
                 def _mark_failed(reason_txt, game_reason="", visit_rec=v, sm=sim_meta, gt=game_time_str):
                     cur_st = None
@@ -2922,6 +3526,11 @@ class GameBridge(object):
                         sim_id=sm["id"],
                     )
                     self.store.push_event("toast", {"title": "Визит сорвался", "body": "{} — {}".format(sm["firstName"], reason_txt)})
+                    if callable(self._visit_status_callback):
+                        try:
+                            self._visit_status_callback(visit_rec["id"], "failed", "Сорвалось: {}".format(reason_txt))
+                        except Exception:
+                            pass
 
                 if v.get("status") == "scheduled":
                     target_total = int(v.get("targetTotalMinutes", 0) or 0)

@@ -59,6 +59,50 @@ class SimPulseHTTPServer(object):
             "rumors": None,
             "promises": None,
         }
+        if hasattr(self.bridge, "set_visit_status_callback"):
+            self.bridge.set_visit_status_callback(self._on_visit_status_changed)
+
+    def _on_visit_status_changed(self, visit_id, status, detail=""):
+        """Automatically syncs visit-linked promises when TS4 confirms arrival or failure."""
+        if not self.backend or not visit_id:
+            return
+        mapped = "kept_auto" if status == "arrived" else ("broken" if status == "failed" else None)
+        if not mapped:
+            return
+        def _sync():
+            try:
+                self.backend.post("/api/promises/sync_visit", {
+                    "visitId": str(visit_id),
+                    "status": mapped,
+                    "statusDetail": str(detail or ""),
+                }, timeout=3.0)
+                self._backend_cache["ts"] = 0
+            except Exception:
+                pass
+        threading.Thread(target=_sync, name="SimPulsePromiseSync", daemon=True).start()
+
+    def _check_auto_promises_async(self, promises):
+        if not self.backend or not promises:
+            return
+        pending_auto = [p for p in promises if isinstance(p, dict) and p.get("status") == "pending" and p.get("kind") == "cooking"]
+        if not pending_auto:
+            return
+        def _run_chk():
+            confirmed_ids = self.bridge.check_auto_activity_promises(pending_auto)
+            if confirmed_ids:
+                def _post_done():
+                    for pid in confirmed_ids:
+                        try:
+                            self.backend.post("/api/promises/status", {
+                                "promiseId": pid,
+                                "status": "kept_auto",
+                                "statusDetail": "Выполнено игрой · готовка началась",
+                            }, timeout=3.0)
+                        except Exception:
+                            pass
+                    self._backend_cache["ts"] = 0
+                threading.Thread(target=_post_done, name="SimPulseAutoPromiseDone", daemon=True).start()
+        self._run_on_main_async(_run_chk)
 
     def _refresh_backend_cache_worker(self):
         try:
@@ -76,6 +120,7 @@ class SimPulseHTTPServer(object):
                         "rumors": b.get("rumors"),
                         "promises": b.get("promises"),
                     }
+                self._check_auto_promises_async(b.get("promises"))
                 return
             h = self.backend.health()
             feed = trends = notifications = rooms = rumors = promises = None
@@ -253,6 +298,49 @@ class SimPulseHTTPServer(object):
                     self._send_json(parent.bridge.get_anchors())
                     return
 
+                if path == "/api/sim/relations":
+                    from urllib.parse import parse_qs
+                    qs = parse_qs(parsed.query)
+                    sid = (qs.get("simId") or [""])[0].strip()
+                    rel_res = parent._run_on_main(lambda s=sid: parent.bridge.get_sim_relationships(s)) or {"ok": False, "subject": {"id": sid, "name": "Персонаж"}, "links": []}
+                    subj = rel_res.get("subject") or {"id": sid}
+                    subj_id = str(subj.get("id") or sid)
+                    active_id = str((parent.bridge.get_snapshot().get("activeSim") or {}).get("id") or "")
+                    bk = parent._get_backend_snapshot()
+                    rumors_all = bk.get("rumors") or []
+                    with parent.store.lock:
+                        diary_all = list(parent.store.data.get("diary") or [])
+                    for lk in (rel_res.get("links") or []):
+                        other_id = str(lk.get("id") or "")
+                        other_name = str(lk.get("name") or "").lower()
+                        subj_name = str(subj.get("name") or "").lower()
+                        pair_hist = []
+                        for d in diary_all:
+                            if not isinstance(d, dict) or d.get("isDemo"):
+                                continue
+                            d_ids = [str(x) for x in (d.get("simIds") or [])]
+                            # ActiveSim <-> OtherSim entries have other_id in simIds
+                            if (subj_id == active_id and other_id in d_ids) or (other_id == active_id and subj_id in d_ids) or (subj_id in d_ids and other_id in d_ids):
+                                pair_hist.append({
+                                    "id": d.get("id"),
+                                    "source": d.get("source"),
+                                    "text": d.get("text"),
+                                    "replyText": d.get("replyText"),
+                                    "gameTime": d.get("gameTime"),
+                                    "lotName": d.get("lotName"),
+                                })
+                                if len(pair_hist) >= 8:
+                                    break
+                        pair_rumors = []
+                        for r in rumors_all:
+                            r_txt = (str(r.get("subjectName") or "") + " " + str(r.get("summary") or "")).lower()
+                            if subj_name and other_name and (subj_name.split(" ")[0] in r_txt and other_name.split(" ")[0] in r_txt):
+                                pair_rumors.append(r.get("summary"))
+                        lk["sharedHistory"] = pair_hist
+                        lk["sharedRumors"] = pair_rumors[:4]
+                    self._send_json(rel_res)
+                    return
+
                 if path == "/api/memory":
                     from urllib.parse import parse_qs
                     qs = parse_qs(parsed.query)
@@ -339,6 +427,49 @@ class SimPulseHTTPServer(object):
                     self._send_json(res or {"ok": True})
                     return
 
+                if path == "/api/sim/relations":
+                    from urllib.parse import parse_qs
+                    qs = parse_qs(parsed.query)
+                    sid = (qs.get("simId") or [""])[0].strip()
+                    rel_res = parent._run_on_main(lambda s=sid: parent.bridge.get_sim_relationships(s)) or {"ok": False, "subject": {"id": sid, "name": "Персонаж"}, "links": []}
+                    subj = rel_res.get("subject") or {"id": sid}
+                    subj_id = str(subj.get("id") or sid)
+                    active_id = str((parent.bridge.get_snapshot().get("activeSim") or {}).get("id") or "")
+                    bk = parent._get_backend_snapshot()
+                    rumors_all = bk.get("rumors") or []
+                    with parent.store.lock:
+                        diary_all = list(parent.store.data.get("diary") or [])
+                    for lk in (rel_res.get("links") or []):
+                        other_id = str(lk.get("id") or "")
+                        other_name = str(lk.get("name") or "").lower()
+                        subj_name = str(subj.get("name") or "").lower()
+                        pair_hist = []
+                        for d in diary_all:
+                            if not isinstance(d, dict) or d.get("isDemo"):
+                                continue
+                            d_ids = [str(x) for x in (d.get("simIds") or [])]
+                            # ActiveSim <-> OtherSim entries have other_id in simIds
+                            if (subj_id == active_id and other_id in d_ids) or (other_id == active_id and subj_id in d_ids) or (subj_id in d_ids and other_id in d_ids):
+                                pair_hist.append({
+                                    "id": d.get("id"),
+                                    "source": d.get("source"),
+                                    "text": d.get("text"),
+                                    "replyText": d.get("replyText"),
+                                    "gameTime": d.get("gameTime"),
+                                    "lotName": d.get("lotName"),
+                                })
+                                if len(pair_hist) >= 8:
+                                    break
+                        pair_rumors = []
+                        for r in rumors_all:
+                            r_txt = (str(r.get("subjectName") or "") + " " + str(r.get("summary") or "")).lower()
+                            if subj_name and other_name and (subj_name.split(" ")[0] in r_txt and other_name.split(" ")[0] in r_txt):
+                                pair_rumors.append(r.get("summary"))
+                        lk["sharedHistory"] = pair_hist
+                        lk["sharedRumors"] = pair_rumors[:4]
+                    self._send_json(rel_res)
+                    return
+
                 if path == "/api/memory":
                     from urllib.parse import parse_qs
                     qs = parse_qs(parsed.query)
@@ -398,27 +529,194 @@ class SimPulseHTTPServer(object):
 
                 if path == "/api/ai/story":
                     target = body.get("targetSim") or {}
+                    contacts = game.get("contacts") or []
                     if parent.backend:
                         res = parent.backend.post("/api/ai/story", {
                             "targetSim": target,
                             "activeSim": game.get("activeSim", {}),
+                            "contacts": contacts,
                             "lotName": lot_name,
-                        }, timeout=22.0)
+                            "gameTime": game_time,
+                        }, timeout=24.0)
                         if res and res.get("ok"):
                             self._send_json(res)
                             return
+                    active = game.get("activeSim") or {"id": "active", "name": "Активный сим", "firstName": "Игрок"}
+                    is_self = str(target.get("id", "")) == str(active.get("id", ""))
+                    acqs = [c for c in contacts if str(c.get("id", "")) != str(active.get("id", "")) and (c.get("isAcquaintance") or c.get("hasRelationship"))]
+                    proposer = (acqs[0] if (is_self and acqs) else (active if is_self else target)) or target
+                    p_name = proposer.get("name") or "Знакомый сим"
+                    p_first = proposer.get("firstName") or p_name.split(" ")[0]
+                    r_name = active.get("name") or "Активный сим"
+                    r_first = active.get("firstName") or r_name.split(" ")[0]
                     self._send_json({
                         "ok": True,
                         "moment": {
-                            "title": "Вечерний разговор на террасе",
-                            "prompt": "Персонаж предлагает вместе запланировать событие на выходные. Как вы отреагируете?",
+                            "id": "story-local-" + str(int(time.time())),
+                            "proposerId": str(proposer.get("id", "")),
+                            "proposerName": p_name,
+                            "proposerFirstName": p_first,
+                            "proposerGender": proposer.get("gender"),
+                            "recipientId": str(active.get("id", "")),
+                            "recipientName": r_name,
+                            "recipientFirstName": r_first,
+                            "isSolo": bool(is_self and not acqs),
+                            "location": "Домашний участок",
+                            "title": "Встреча с {}".format(p_first),
+                            "proposal": "{} предлагает {} зайти сегодня в гости к 19:00 или договориться вместе приготовить ужин.".format(p_name, r_first),
                             "choices": [
-                                "Поддержать идею и устроить вечер с друзьями",
-                                "Предложить спокойную прогулку вдвоём",
-                                "Отложить решение до завтра",
+                                {
+                                    "id": "accept_visit",
+                                    "label": "Пригласить {} домой сегодня в 19:00".format(p_first),
+                                    "outcomeLabel": "Запланирует реальный визит на 19:00, создаст авто-план и +3 к дружбе",
+                                    "effectType": "schedule_visit",
+                                    "visitDestination": "home",
+                                    "visitHour": 19,
+                                    "visitMinute": 0,
+                                    "promiseTitle": "{} зайдёт в гости к 19:00".format(p_first),
+                                    "friendshipDelta": 3,
+                                },
+                                {
+                                    "id": "make_plan",
+                                    "label": "Договориться приготовить ужин вместе",
+                                    "outcomeLabel": "Добавит отдельный план «Приготовить ужин вместе» и +2 к дружбе",
+                                    "effectType": "create_promise",
+                                    "promiseTitle": "Приготовить ужин вместе с {}".format(p_first),
+                                    "friendshipDelta": 2,
+                                },
+                                {
+                                    "id": "decline",
+                                    "label": "Вежливо перенести на другой день",
+                                    "outcomeLabel": "Сохранит отказ без новых планов (-1 к дружбе)",
+                                    "effectType": "decline",
+                                    "friendshipDelta": -1,
+                                },
                             ],
                             "mode": "fallback",
                         },
+                    })
+                    return
+
+                if path == "/api/story/choose":
+                    choice = body.get("choice") or {}
+                    moment = body.get("moment") or {}
+                    eff = str(choice.get("effectType") or "decline")
+                    proposer_id = str(moment.get("proposerId") or body.get("simId") or "").strip()
+                    proposer_name = moment.get("proposerName") or body.get("simName") or "Сим"
+                    proposer_first = moment.get("proposerFirstName") or proposer_name.split(" ")[0]
+                    proposer_gender = moment.get("proposerGender")
+                    req_delta = int(choice.get("friendshipDelta") or 0)
+                    applied_delta = 0
+                    created_visit = None
+                    created_promise = None
+                    result_parts = []
+
+                    if proposer_id and req_delta and proposer_id != str((game.get("activeSim") or {}).get("id", "")):
+                        d_res = parent._run_on_main(lambda: parent.bridge.apply_relationship_delta(proposer_id, req_delta, 0)) or {}
+                        applied_delta = int(d_res.get("appliedFriendshipDelta") or 0)
+
+                    if eff == "schedule_visit" and proposer_id:
+                        clk = game.get("clock") or {}
+                        cur_abs = int(clk.get("absDay", 0) or 0)
+                        cur_h = int(clk.get("hour", 12) or 12)
+                        cur_m = int(clk.get("minute", 0) or 0)
+                        vh = int(choice.get("visitHour") if choice.get("visitHour") is not None else 19)
+                        vm = int(choice.get("visitMinute") if choice.get("visitMinute") is not None else 0)
+                        cur_total = cur_abs * 1440 + cur_h * 60 + cur_m
+                        target_abs = cur_abs
+                        day_lbl = "сегодня"
+                        if target_abs * 1440 + vh * 60 + vm <= cur_total + 15:
+                            target_abs = cur_abs + 1
+                            day_lbl = "завтра"
+                        tid = "dm_" + proposer_id
+                        with parent.store.lock:
+                            if tid not in parent.store.data["threads"]:
+                                parent.store.data["threads"][tid] = {
+                                    "id": tid, "title": proposer_name, "isGroup": False,
+                                    "participants": [{"id": proposer_id, "name": proposer_name, "firstName": proposer_first, "gender": proposer_gender}],
+                                    "unread": 0, "messages": [],
+                                }
+                        vis_rec = {
+                            "simId": proposer_id,
+                            "simName": proposer_name,
+                            "simFirstName": proposer_first,
+                            "simGender": proposer_gender,
+                            "threadId": tid,
+                            "destinationType": choice.get("visitDestination") or "home",
+                            "locationLabel": lot_name if game.get("lot", {}).get("isHomeLot") else "Домашний участок",
+                            "dayLabel": day_lbl,
+                            "timeLabel": "{:02d}:{:02d}".format(vh, vm),
+                            "displayWhen": "{}, {:02d}:{:02d}".format(day_lbl, vh, vm),
+                            "targetAbsDay": target_abs,
+                            "targetHour": vh,
+                            "targetMinute": vm,
+                            "targetTotalMinutes": target_abs * 1440 + vh * 60 + vm,
+                            "isImmediate": False,
+                        }
+                        created_visit = parent.store.upsert_scheduled_visit(vis_rec)
+                        parent.store.append_thread_system_message(
+                            tid,
+                            "Визит запланирован на {}".format(created_visit["displayWhen"]),
+                            msg_type="system_visit",
+                            visit_id=created_visit["id"],
+                            visit_status="scheduled",
+                            game_time=game_time,
+                        )
+                        if parent.backend:
+                            p_title = choice.get("promiseTitle") or "{} зайдёт в гости ({})".format(proposer_first, created_visit["displayWhen"])
+                            p_res = parent.backend.post("/api/promises/create", {
+                                "simId": proposer_id,
+                                "simName": proposer_name,
+                                "actorSimId": str((game.get("activeSim") or {}).get("id", "")),
+                                "actorSimName": active_name,
+                                "title": p_title,
+                                "gameTime": game_time,
+                                "kind": "visit",
+                                "verifyMode": "auto_visit",
+                                "linkedVisitId": created_visit["id"],
+                                "status": "scheduled",
+                                "statusDetail": "Запланирован визит на {} (подтвердится игрой)".format(created_visit["displayWhen"]),
+                            }, timeout=3.0)
+                            if p_res and p_res.get("ok"):
+                                created_promise = p_res.get("promise")
+                                parent._backend_cache["ts"] = 0
+                        parent._run_on_main_async(lambda sv=created_visit: parent.bridge.show_native_notification(
+                            "story_visit_" + str(sv["id"]), "Визит запланирован",
+                            "{} придёт {}.".format(sv["simFirstName"], sv["displayWhen"]), sim_id=sv["simId"],
+                        ))
+                        result_parts.append("Запланирован визит на {} (подтвердится автоматически при прибытии)".format(created_visit["displayWhen"]))
+
+                    elif eff == "create_promise":
+                        p_title = choice.get("promiseTitle") or choice.get("label") or "Совместный план"
+                        if parent.backend:
+                            p_res = parent.backend.post("/api/promises/create", {
+                                "simId": proposer_id or str((game.get("activeSim") or {}).get("id", "")),
+                                "simName": proposer_name,
+                                "actorSimId": str((game.get("activeSim") or {}).get("id", "")),
+                                "actorSimName": active_name,
+                                "title": p_title,
+                                "gameTime": game_time,
+                            }, timeout=3.0)
+                            if p_res and p_res.get("ok"):
+                                created_promise = p_res.get("promise")
+                                parent._backend_cache["ts"] = 0
+                        result_parts.append("Создан план «{}» в разделе «Обещания и планы»".format(p_title))
+
+                    elif eff == "start_chat" and proposer_id:
+                        c_res = parent._run_on_main(lambda: parent.bridge.ensure_sims_chatting(proposer_id, force=True))
+                        result_parts.append("Запущен разговор на участке" if (c_res and c_res.get("ok")) else "Персонаж сейчас не рядом для очного разговора")
+                    else:
+                        result_parts.append("Выбор сохранён без новых планов")
+
+                    if applied_delta != 0:
+                        result_parts.append("дружба {}{}".format("+" if applied_delta > 0 else "", applied_delta))
+
+                    self._send_json({
+                        "ok": True,
+                        "resultText": " · ".join(result_parts),
+                        "appliedFriendshipDelta": applied_delta,
+                        "createdVisit": created_visit,
+                        "createdPromise": created_promise,
                     })
                     return
 
@@ -434,6 +732,15 @@ class SimPulseHTTPServer(object):
                     primary_part = parts[0] if parts else {}
                     primary_sid = str(primary_part.get("id", "")) if isinstance(primary_part, dict) else ""
                     active_visits_for_sim = parent.store.get_active_visits_for_sim(primary_sid, thread_id=tid) if not is_grp else []
+                    live_ctx = parent._run_on_main(lambda s=primary_sid: parent.bridge.get_live_dialogue_context(s)) if (primary_sid and not is_grp) else {}
+                    fresh_active = dict(game.get("activeSim") or {})
+                    if isinstance(live_ctx, dict) and live_ctx.get("activeSim"):
+                        fresh_active.update(live_ctx["activeSim"])
+                    fresh_parts = list(parts)
+                    if not is_grp and fresh_parts and isinstance(fresh_parts[0], dict) and isinstance(live_ctx, dict) and live_ctx.get("targetSim"):
+                        merged_p0 = dict(fresh_parts[0])
+                        merged_p0.update(live_ctx["targetSim"])
+                        fresh_parts[0] = merged_p0
                     t_bk0 = time.time()
                     if parent.backend and not body.get("simulateError"):
                         with parent.store.lock:
@@ -444,17 +751,21 @@ class SimPulseHTTPServer(object):
                             ][-10:]
                         payload = {
                             "threadId": tid,
-                            "participants": parts,
+                            "participants": fresh_parts,
                             "isGroup": is_grp,
                             "text": body.get("text", ""),
-                            "activeSim": game.get("activeSim", {}),
+                            "activeSim": fresh_active,
                             "gameTime": game_time,
                             "lotName": lot_name,
                             "scheduledVisits": active_visits_for_sim,
+                            "conversationState": (live_ctx or {}).get("conversationState"),
+                            "locationContext": (live_ctx or {}).get("locationContext"),
                             "scene": {
                                 "timeOfDay": game.get("clock", {}).get("timeOfDay", ""),
                                 "nearbySims": game.get("lot", {}).get("nearbySims", []),
                                 "scheduledVisits": active_visits_for_sim,
+                                "conversationState": (live_ctx or {}).get("conversationState"),
+                                "locationContext": (live_ctx or {}).get("locationContext"),
                             },
                             "history": hist,
                         }
@@ -570,13 +881,45 @@ class SimPulseHTTPServer(object):
                                 res["thread"] = parent.store.data["threads"].get(tid, res.get("thread"))
                             res["scheduledVisit"] = scheduled_visit
 
-                    # Non-blocking single-batch TS4 main-thread dispatch for deltas + native notification!
+                    # Verify & apply relationship deltas synchronously BEFORE returning chat reply!
+                    if res.get("ok") and rel_deltas:
+                        def _apply_chat_deltas(deltas=rel_deltas):
+                            out_map = {}
+                            for sid, fd, rd in deltas:
+                                out_map[str(sid)] = parent.bridge.apply_relationship_delta(sid, fd, rd)
+                            return out_map
+                        applied_map = parent._run_on_main(_apply_chat_deltas) or {}
+                        for rmsg in (res.get("replies") or []):
+                            dinfo = applied_map.get(str(rmsg.get("senderId", "")))
+                            if dinfo is not None:
+                                rmsg["friendshipDelta"] = int(dinfo.get("appliedFriendshipDelta") or 0)
+                                rmsg["romanceDelta"] = int(dinfo.get("appliedRomanceDelta") or 0)
+
+                    # Also create an auto-verified visit promise when a visit is scheduled!
+                    if scheduled_visit is not None and parent.backend:
+                        try:
+                            parent.backend.post("/api/promises/create", {
+                                "simId": scheduled_visit["simId"],
+                                "simName": scheduled_visit["simName"],
+                                "actorSimId": str((game.get("activeSim") or {}).get("id", "")),
+                                "actorSimName": active_name,
+                                "title": "{} придёт в гости ({})".format(scheduled_visit["simFirstName"], scheduled_visit["displayWhen"]),
+                                "gameTime": game_time,
+                                "kind": "visit",
+                                "verifyMode": "auto_visit",
+                                "linkedVisitId": scheduled_visit["id"],
+                                "status": "scheduled",
+                                "statusDetail": "Ожидает прибытия на участок (подтвердится игрой)",
+                            }, timeout=2.5)
+                            parent._backend_cache["ts"] = 0
+                        except Exception:
+                            pass
+
+                    # Non-blocking single-batch TS4 main-thread dispatch for native notifications & immediate visits!
                     if res.get("ok"):
                         replies_list = res.get("replies") or []
                         part_by_id = {str(p.get("id", "")): p for p in parts}
-                        def _post_chat_effects(deltas=rel_deltas, reps=replies_list, pmap=part_by_id, sv=scheduled_visit):
-                            for sid, fd, rd in deltas:
-                                parent.bridge.apply_relationship_delta(sid, fd, rd)
+                        def _post_chat_effects(reps=replies_list, pmap=part_by_id, sv=scheduled_visit):
                             if sv is not None:
                                 if sv.get("isImmediate"):
                                     parent.bridge.show_native_notification(
@@ -752,22 +1095,53 @@ class SimPulseHTTPServer(object):
                     primary_lot_sid = str(valid_targets[0].get("id", "")) if (valid_targets and isinstance(valid_targets[0], dict)) else ""
                     lot_pair_hist = parent.store.get_pair_history(primary_lot_sid, limit=10) if primary_lot_sid else []
                     lot_active_visits = parent.store.get_active_visits_for_sim(primary_lot_sid) if primary_lot_sid else []
+                    user_say_text = body.get("text", "")
+                    req_action = parent.bridge.detect_requested_action(user_say_text)
+
+                    # Fetch live mood/relationship/conversationTone/room AND attempt explicit requested action FIRST!
+                    def _pre_ctx_and_action(s=primary_lot_sid, act=req_action):
+                        lctx = parent.bridge.get_live_dialogue_context(s) if s else {}
+                        a_out = None
+                        if s and act:
+                            a_out = parent.bridge.execute_sim_action(
+                                s, act,
+                                conversation_state=(lctx or {}).get("conversationState"),
+                                target_rel=(lctx or {}).get("targetSim"),
+                            )
+                        return lctx, a_out
+                    live_lot_ctx, pre_action_outcome = parent._run_on_main(_pre_ctx_and_action) or ({}, None)
+
+                    fresh_lot_active = dict(game.get("activeSim") or {})
+                    if isinstance(live_lot_ctx, dict) and live_lot_ctx.get("activeSim"):
+                        fresh_lot_active.update(live_lot_ctx["activeSim"])
+                    fresh_lot_targets = list(valid_targets)
+                    if fresh_lot_targets and isinstance(fresh_lot_targets[0], dict) and isinstance(live_lot_ctx, dict) and live_lot_ctx.get("targetSim"):
+                        mt0 = dict(fresh_lot_targets[0])
+                        mt0.update(live_lot_ctx["targetSim"])
+                        fresh_lot_targets[0] = mt0
+
                     t_bk0 = time.time()
                     if parent.backend:
                         ai_res = parent.backend.post("/api/ai/lot", {
-                            "targets": valid_targets,
-                            "text": body.get("text", ""),
+                            "targets": fresh_lot_targets,
+                            "text": user_say_text,
                             "topic": body.get("topic", ""),
                             "tone": body.get("tone", ""),
-                            "activeSim": game.get("activeSim", {}),
+                            "activeSim": fresh_lot_active,
                             "gameTime": game_time,
                             "lotName": lot_name,
                             "history": lot_pair_hist,
                             "scheduledVisits": lot_active_visits,
+                            "conversationState": (live_lot_ctx or {}).get("conversationState"),
+                            "locationContext": (live_lot_ctx or {}).get("locationContext"),
+                            "actionOutcome": pre_action_outcome,
                             "scene": {
                                 "timeOfDay": game.get("clock", {}).get("timeOfDay", ""),
                                 "nearbySims": game.get("lot", {}).get("nearbySims", []),
                                 "scheduledVisits": lot_active_visits,
+                                "conversationState": (live_lot_ctx or {}).get("conversationState"),
+                                "locationContext": (live_lot_ctx or {}).get("locationContext"),
+                                "actionOutcome": pre_action_outcome,
                             },
                         }, timeout=26.0)
                         if ai_res and ai_res.get("ok"):
@@ -779,36 +1153,65 @@ class SimPulseHTTPServer(object):
                         "ai", "lot", first_lot_rep.get("mode", "local_fallback"),
                         "model={} latency={}ms reason={}".format(first_lot_rep.get("model", ""), backend_ms, first_lot_rep.get("fallbackReason", "") or ("ok" if ai_replies else "backend_unreachable_or_timeout")),
                         "AI lot reply",
-                        {"simId": primary_lot_sid, "historyLen": len(lot_pair_hist)},
+                        {"simId": primary_lot_sid, "historyLen": len(lot_pair_hist), "room": ((live_lot_ctx or {}).get("locationContext") or {}).get("room", "")},
                     )
+
+                    # Synchronously verify & apply AI-chosen actions and relationship deltas in TS4 BEFORE building bubbles!
+                    verified_ai_replies = []
+                    for rr in (ai_replies or []):
+                        rr_copy = dict(rr)
+                        sid = str(rr_copy.get("simId") or primary_lot_sid)
+                        act = rr_copy.get("action") or "none"
+                        f_d = int(rr_copy.get("friendshipDelta") or 0)
+                        r_d = int(rr_copy.get("romanceDelta") or 0)
+                        emo = rr_copy.get("emotion")
+
+                        def _verify_one(s=sid, a=act, fd=f_d, rd=r_d, em=emo, pre_act=pre_action_outcome, lctx=live_lot_ctx):
+                            parent.bridge.restore_speed_after_input()
+                            act_res = pre_act if (pre_act is not None and s == primary_lot_sid) else None
+                            if act_res is None and a and a != "none":
+                                act_res = parent.bridge.execute_sim_action(
+                                    s, a,
+                                    conversation_state=(lctx or {}).get("conversationState"),
+                                    target_rel=(lctx or {}).get("targetSim"),
+                                )
+                            delta_res = parent.bridge.apply_relationship_delta(s, fd, rd) if (fd or rd) else {"appliedFriendshipDelta": 0, "appliedRomanceDelta": 0}
+                            if em and s:
+                                parent.bridge.apply_emotion_buff(s, em)
+                            return act_res, delta_res
+
+                        act_res, delta_res = parent._run_on_main(_verify_one) or (None, {"appliedFriendshipDelta": 0, "appliedRomanceDelta": 0})
+                        # Replace raw LLM deltas with TS4-verified applied deltas!
+                        rr_copy["friendshipDelta"] = int((delta_res or {}).get("appliedFriendshipDelta") or 0)
+                        rr_copy["romanceDelta"] = int((delta_res or {}).get("appliedRomanceDelta") or 0)
+                        if act_res is not None:
+                            rr_copy["actionAttempted"] = act_res.get("action") or act
+                            rr_copy["actionConfirmed"] = bool(act_res.get("confirmed"))
+                            if not act_res.get("confirmed"):
+                                rr_copy["action"] = "none"
+                                rr_copy["actionFailedReason"] = act_res.get("reasonText") or ""
+                            else:
+                                rr_copy["action"] = act_res.get("action") or act
+                        verified_ai_replies.append(rr_copy)
 
                     res = parent.store.send_lot_say(
-                        targets=valid_targets,
-                        text=body.get("text", ""),
+                        targets=fresh_lot_targets,
+                        text=user_say_text,
                         active_sim_name=active_name,
-                        active_sim_gender=(game.get("activeSim") or {}).get("gender"),
+                        active_sim_gender=(fresh_lot_active or {}).get("gender"),
                         game_time=game_time,
                         lot_name=lot_name,
-                        ai_replies=ai_replies,
+                        ai_replies=verified_ai_replies if verified_ai_replies else None,
+                        conversation_state=(live_lot_ctx or {}).get("conversationState"),
+                        location_context=(live_lot_ctx or {}).get("locationContext"),
+                        action_outcome=pre_action_outcome,
                     )
 
-                    # Single non-blocking main-thread batch for restore speed, deltas, animations, buffs & native notifications
+                    # Non-blocking main-thread notifications
                     bubbles_out = res.get("bubbles") or []
-                    tgt_by_id = {str(t.get("id", "")): t for t in valid_targets if isinstance(t, dict)}
-                    def _post_lot_effects(reps=ai_replies or [], bbls=bubbles_out, tmap=tgt_by_id):
+                    tgt_by_id = {str(t.get("id", "")): t for t in fresh_lot_targets if isinstance(t, dict)}
+                    def _post_lot_notifs(bbls=bubbles_out, tmap=tgt_by_id):
                         parent.bridge.restore_speed_after_input()
-                        for rr in reps:
-                            f_d = rr.get("friendshipDelta", 0)
-                            r_d = rr.get("romanceDelta", 0)
-                            act = rr.get("action", "none")
-                            sid = rr.get("simId")
-                            if (f_d or r_d) and sid:
-                                parent.bridge.apply_relationship_delta(sid, f_d, r_d)
-                            if sid:
-                                parent.bridge.execute_sim_action(sid, act)
-                            emo = rr.get("emotion")
-                            if emo and sid:
-                                parent.bridge.apply_emotion_buff(sid, emo)
                         for b in bbls:
                             sid = str(b.get("simId", ""))
                             sim_obj = tmap.get(sid) or parent.bridge._find_contact_dict(sid) or {"id": sid, "name": b.get("simName", "Сим")}
@@ -818,7 +1221,7 @@ class SimPulseHTTPServer(object):
                                 str(b.get("text", ""))[:160],
                                 sim_id=sid,
                             )
-                    parent._run_on_main_async(_post_lot_effects)
+                    parent._run_on_main_async(_post_lot_notifs)
                     res["timings"] = {
                         "bridgePreMs": bridge_pre_ms,
                         "backendMs": backend_ms,
@@ -832,14 +1235,17 @@ class SimPulseHTTPServer(object):
                     pid = body.get("promiseId")
                     st = body.get("status", "kept")
                     sid = body.get("simId")
+                    detail = body.get("statusDetail", "")
                     if parent.backend:
-                        b_res = parent.backend.post("/api/promises/status", {"promiseId": pid, "status": st}, timeout=3.0)
+                        parent.backend.post("/api/promises/status", {"promiseId": pid, "status": st, "statusDetail": detail}, timeout=3.0)
                         parent._backend_cache["ts"] = 0
+                    applied_f = 0
                     if sid:
                         delta = 5 if st == "kept" else (-5 if st == "broken" else 0)
                         if delta:
-                            parent._run_on_main(lambda: parent.bridge.apply_relationship_delta(sid, delta, 0))
-                    self._send_json({"ok": True, "status": st})
+                            d_res = parent._run_on_main(lambda: parent.bridge.apply_relationship_delta(sid, delta, 0)) or {}
+                            applied_f = int(d_res.get("appliedFriendshipDelta") or 0)
+                    self._send_json({"ok": True, "status": st, "appliedFriendshipDelta": applied_f})
                     return
 
                 if path == "/api/sim/bring_closer":

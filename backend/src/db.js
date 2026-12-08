@@ -193,6 +193,13 @@ class SimPulseDB {
     try { this.db.exec('ALTER TABLE sim_memories ADD COLUMN goal TEXT;'); } catch (e) {}
     try { this.db.exec('ALTER TABLE sim_memories ADD COLUMN secret TEXT;'); } catch (e) {}
     try { this.db.exec('ALTER TABLE sim_memories ADD COLUMN secret_revealed INTEGER DEFAULT 0;'); } catch (e) {}
+    try { this.db.exec('ALTER TABLE promises ADD COLUMN actor_sim_id TEXT;'); } catch (e) {}
+    try { this.db.exec('ALTER TABLE promises ADD COLUMN actor_sim_name TEXT;'); } catch (e) {}
+    try { this.db.exec('ALTER TABLE promises ADD COLUMN game_time TEXT;'); } catch (e) {}
+    try { this.db.exec("ALTER TABLE promises ADD COLUMN kind TEXT DEFAULT 'manual';"); } catch (e) {}
+    try { this.db.exec("ALTER TABLE promises ADD COLUMN verify_mode TEXT DEFAULT 'manual';"); } catch (e) {}
+    try { this.db.exec('ALTER TABLE promises ADD COLUMN linked_visit_id TEXT;'); } catch (e) {}
+    try { this.db.exec('ALTER TABLE promises ADD COLUMN status_detail TEXT;'); } catch (e) {}
   }
 
   _seedIfEmpty() {
@@ -465,36 +472,94 @@ class SimPulseDB {
     }));
   }
 
-  addPromise(simId, simName, title) {
+  _formatPromiseRow(r) {
+    return {
+      id: r.id,
+      simId: r.sim_id,
+      simName: r.sim_name,
+      actorSimId: r.actor_sim_id || '',
+      actorSimName: r.actor_sim_name || '',
+      title: r.title,
+      status: r.status,
+      gameTime: r.game_time || '',
+      kind: r.kind || 'manual',
+      verifyMode: r.verify_mode || 'manual',
+      linkedVisitId: r.linked_visit_id || '',
+      statusDetail: r.status_detail || '',
+      time: this._relativeTime(r.created_at),
+      createdAt: r.created_at,
+    };
+  }
+
+  addPromise(simId, simName, title, opts = {}) {
     const clean = String(title || '').trim();
     if (!clean) return null;
+    const sid = String(simId || '');
+    const linkedVisitId = String(opts.linkedVisitId || '').trim();
+    // Deduplicate active promise by linkedVisitId or identical (simId, title)
+    if (linkedVisitId) {
+      const ex = this.db.prepare("SELECT * FROM promises WHERE linked_visit_id = ? AND status IN ('pending','scheduled') LIMIT 1").get(linkedVisitId);
+      if (ex) return this._formatPromiseRow(ex);
+    }
+    const existing = this.db.prepare("SELECT * FROM promises WHERE sim_id = ? AND LOWER(title) = LOWER(?) AND status IN ('pending','scheduled') LIMIT 1").get(sid, clean);
+    if (existing) return this._formatPromiseRow(existing);
+
+    const low = clean.toLowerCase();
+    const inferredKind = opts.kind || (
+      linkedVisitId || /зайд|прид|в\s+гост|визит|на\s+чай|домой/.test(low)
+        ? 'visit'
+        : (/торт|испеч|приготов|готов|ужин|обед|пирог/.test(low) ? 'cooking' : 'manual')
+    );
+    const inferredVerify = opts.verifyMode || (
+      linkedVisitId ? 'auto_visit' : (inferredKind === 'cooking' ? 'auto_activity' : 'manual')
+    );
     const id = 'prm-' + crypto.randomBytes(4).toString('hex');
     const now = Math.floor(Date.now() / 1000);
-    this.db.prepare('INSERT INTO promises (id, sim_id, sim_name, title, status, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, String(simId || ''), simName || 'Сим', clean, 'pending', now);
-    return { id, simId: String(simId || ''), simName, title: clean, status: 'pending', time: 'Только что', createdAt: now };
+    const initialStatus = opts.status || 'pending';
+    const statusDetail = opts.statusDetail || (
+      inferredVerify === 'auto_visit'
+        ? 'Ожидает прибытия на участок (подтвердится игрой)'
+        : (inferredVerify === 'auto_activity' ? 'Ожидает выполнения (или отметьте вручную)' : 'Отмечается вручную')
+    );
+    this.db.prepare(`
+      INSERT INTO promises (id, sim_id, sim_name, title, status, created_at, actor_sim_id, actor_sim_name, game_time, kind, verify_mode, linked_visit_id, status_detail)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id, sid, simName || 'Сим', clean, initialStatus, now,
+      String(opts.actorSimId || ''), String(opts.actorSimName || ''), String(opts.gameTime || ''),
+      inferredKind, inferredVerify, linkedVisitId, statusDetail
+    );
+    const row = this.db.prepare('SELECT * FROM promises WHERE id = ?').get(id);
+    return row ? this._formatPromiseRow(row) : null;
   }
 
   listPromises(simId = null) {
     const rows = simId
-      ? this.db.prepare('SELECT * FROM promises WHERE sim_id = ? ORDER BY created_at DESC LIMIT 20').all(String(simId))
-      : this.db.prepare('SELECT * FROM promises ORDER BY created_at DESC LIMIT 30').all();
-    return rows.map(r => ({
-      id: r.id,
-      simId: r.sim_id,
-      simName: r.sim_name,
-      title: r.title,
-      status: r.status,
-      time: this._relativeTime(r.created_at),
-      createdAt: r.created_at,
-    }));
+      ? this.db.prepare('SELECT * FROM promises WHERE sim_id = ? ORDER BY created_at DESC LIMIT 25').all(String(simId))
+      : this.db.prepare('SELECT * FROM promises ORDER BY created_at DESC LIMIT 40').all();
+    return rows.map(r => this._formatPromiseRow(r));
   }
 
-  updatePromiseStatus(promiseId, status) {
-    const st = ['pending', 'kept', 'broken'].includes(status) ? status : 'kept';
-    this.db.prepare('UPDATE promises SET status = ? WHERE id = ?').run(st, String(promiseId));
+  updatePromiseStatus(promiseId, status, statusDetail = '') {
+    const allowed = ['pending', 'scheduled', 'kept', 'kept_auto', 'broken', 'cancelled'];
+    const st = allowed.includes(status) ? status : 'kept';
+    const detail = statusDetail || (
+      st === 'kept_auto' ? 'Выполнено игрой' :
+      (st === 'kept' ? 'Отмечено выполненным вручную' :
+      (st === 'cancelled' ? 'Отменено вручную' :
+      (st === 'broken' ? 'Не выполнено' : '')))
+    );
+    this.db.prepare('UPDATE promises SET status = ?, status_detail = ? WHERE id = ?').run(st, detail, String(promiseId));
     const r = this.db.prepare('SELECT * FROM promises WHERE id = ?').get(String(promiseId));
-    return r ? { id: r.id, simId: r.sim_id, simName: r.sim_name, title: r.title, status: r.status } : null;
+    return r ? this._formatPromiseRow(r) : null;
+  }
+
+  updatePromiseByVisitId(visitId, status, statusDetail = '') {
+    const vid = String(visitId || '').trim();
+    if (!vid) return null;
+    const r = this.db.prepare('SELECT * FROM promises WHERE linked_visit_id = ? ORDER BY created_at DESC LIMIT 1').get(vid);
+    if (!r) return null;
+    return this.updatePromiseStatus(r.id, status, statusDetail);
   }
 
   listSimFacts(simId) {

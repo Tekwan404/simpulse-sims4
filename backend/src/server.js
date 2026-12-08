@@ -138,7 +138,14 @@ function createServer(opts = {}) {
           userText: body.text || '',
           isGroup: !!body.isGroup,
           groupMembers: participants,
-          scene: { ...(body.scene || {}), scheduledVisits: body.scheduledVisits || (body.scene && body.scene.scheduledVisits) || [] },
+          scene: {
+            ...(body.scene || {}),
+            gameTime: body.gameTime || '',
+            scheduledVisits: body.scheduledVisits || (body.scene && body.scene.scheduledVisits) || [],
+            conversationState: body.conversationState || (body.scene && body.scene.conversationState) || null,
+            locationContext: body.locationContext || (body.scene && body.scene.locationContext) || null,
+            actionOutcome: body.actionOutcome || (body.scene && body.scene.actionOutcome) || null,
+          },
         });
         const tDb0 = Date.now();
         // Persist in SQLite diary as well
@@ -181,7 +188,14 @@ function createServer(opts = {}) {
             userText: body.text || '',
             topic: body.topic || '',
             tone: body.tone || '',
-            scene: { ...(body.scene || {}), scheduledVisits: body.scheduledVisits || (body.scene && body.scene.scheduledVisits) || [] },
+            scene: {
+              ...(body.scene || {}),
+              gameTime: body.gameTime || '',
+              scheduledVisits: body.scheduledVisits || (body.scene && body.scene.scheduledVisits) || [],
+              conversationState: body.conversationState || (body.scene && body.scene.conversationState) || null,
+              locationContext: body.locationContext || (body.scene && body.scene.locationContext) || null,
+              actionOutcome: body.actionOutcome || (body.scene && body.scene.actionOutcome) || null,
+            },
           });
           llmTotal += (r.latencyMs || 0);
           prepTotal += (r.prepMs || 0);
@@ -250,7 +264,9 @@ function createServer(opts = {}) {
         const moment = await ai.generateStoryMoment({
           targetSim: body.targetSim || { id: 'sim', name: 'Сим' },
           activeSim: body.activeSim || { name: 'Игрок' },
+          contacts: Array.isArray(body.contacts) ? body.contacts : [],
           lotName: body.lotName || '',
+          gameTime: body.gameTime || '',
         });
         return sendJson(res, { ok: true, moment, usage: db.getUsageStats() });
       }
@@ -352,9 +368,30 @@ function createServer(opts = {}) {
         return sendJson(res, { ok: true, promises: db.listPromises(simId) });
       }
 
+      if (req.method === 'POST' && pathname === '/api/promises/create') {
+        const body = await readJson(req);
+        const pr = db.addPromise(body.simId, body.simName, body.title, {
+          actorSimId: body.actorSimId,
+          actorSimName: body.actorSimName,
+          gameTime: body.gameTime,
+          kind: body.kind,
+          verifyMode: body.verifyMode,
+          linkedVisitId: body.linkedVisitId,
+          status: body.status,
+          statusDetail: body.statusDetail,
+        });
+        return sendJson(res, { ok: true, promise: pr });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/promises/sync_visit') {
+        const body = await readJson(req);
+        const updated = db.updatePromiseByVisitId(body.visitId, body.status, body.statusDetail || '');
+        return sendJson(res, { ok: true, promise: updated });
+      }
+
       if (req.method === 'POST' && pathname === '/api/promises/status') {
         const body = await readJson(req);
-        const updated = db.updatePromiseStatus(body.promiseId, body.status);
+        const updated = db.updatePromiseStatus(body.promiseId, body.status, body.statusDetail || '');
         return sendJson(res, { ok: true, promise: updated });
       }
 

@@ -350,13 +350,37 @@ class SimPulseStore(object):
         hist = self.get_pair_history(sim_id, limit=limit * 2)
         return [m["text"] for m in hist if m.get("senderId") != "active"][-limit:]
 
-    def _generate_local_reply(self, sim_name, text, context="phone", mood="", gender=None, active_gender=None, scheduled_visits=None, recent_replies=None):
+    def _generate_local_reply(self, sim_name, text, context="phone", mood="", gender=None, active_gender=None, scheduled_visits=None, recent_replies=None, conversation_state=None, location_context=None, action_outcome=None):
         raw = str(text or "").strip()
         low = raw.lower()
         g = ru_grammar.resolve_gender(gender)
         ag = ru_grammar.resolve_gender(active_gender)
         active_visits = list(scheduled_visits or [])
+        conv = conversation_state or {}
+        loc = location_context or {}
+        act_out = action_outcome or None
+        is_hurt = bool(conv.get("isHostileOrHurt")) or any(k in str(mood or "").lower() for k in ("сердит", "злост", "ярост"))
         seed = "{}:{}".format(sim_name or "", raw)
+
+        # 0) Hurtful/hostile state or refused physical action overrides cheerful templates
+        if (act_out and act_out.get("refused")) or (is_hurt and re.search(r"обним|обнят|объяти|поцелу|флирт|люблю|милая|милый", low)):
+            opts = [
+                "Сейчас совсем не время для объятий — мне всё ещё неприятно после нашего разговора. Давай сначала спокойно разберёмся.",
+                "Отстранись, пожалуйста. После такого разговора мне сначала хочется услышать нормальные извинения.",
+            ]
+            return self._pick_non_repeating(opts, recent_replies, seed)
+        if act_out and not act_out.get("confirmed") and act_out.get("action"):
+            return "Сейчас не получилось это сделать — давай чуть позже, когда будет удобнее."
+        if is_hurt and not re.search(r"извини|прости", low):
+            opts = [
+                ru_grammar.pick(g, "Я всё ещё обижен. Если хочешь нормально поговорить — начни с извинений.", "Я всё ещё обижена. Если хочешь нормально поговорить — начни с извинений.", "Мне всё ещё неприятно после этого разговора."),
+                "У меня сейчас нет настроения делать вид, что ничего не случилось.",
+            ]
+            return self._pick_non_repeating(opts, recent_replies, seed)
+
+        # 0b) Spatial awareness: bathroom + cake/cooking -> suggest heading to kitchen
+        if loc.get("roomKnown") and "ванн" in str(loc.get("room") or "").lower() and not loc.get("activeIsCooking") and not loc.get("targetIsCooking") and re.search(r"торт|испеч|готов|кухн|пирог", low):
+            return "Про торт я помню! Только мы сейчас в ванной — давай сначала перейдём на кухню, и там уже начнём готовить."
 
         # 1) Active scheduled visit follow-up
         if active_visits and re.search(r"жду|скоро|прид[её]ш|во\s+сколько|не\s+забуд|готов|где\s+ты|выходиш", low):
@@ -612,7 +636,7 @@ class SimPulseStore(object):
             self.save()
             return th
 
-    def send_lot_say(self, targets, text, active_sim_name, game_time, lot_name, ai_replies=None, active_sim_gender=None):
+    def send_lot_say(self, targets, text, active_sim_name, game_time, lot_name, ai_replies=None, active_sim_gender=None, conversation_state=None, location_context=None, action_outcome=None):
         with self.lock:
             now = int(time.time())
             bubbles = []
@@ -629,8 +653,9 @@ class SimPulseStore(object):
                 ][:6]
                 sched_v = [dict(v) for v in self.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning", "arrived") and str(v.get("simId", "")) == r_id]
                 reply_text = (ar or {}).get("text") or self._generate_local_reply(
-                    r_name, text, context="lot", gender=t.get("gender"),
+                    r_name, text, context="lot", mood=t.get("mood", ""), gender=t.get("gender"),
                     active_gender=active_sim_gender, scheduled_visits=sched_v, recent_replies=prev_reps,
+                    conversation_state=conversation_state, location_context=location_context, action_outcome=action_outcome,
                 )
                 reply_mode = (ar or {}).get("mode", "fallback")
                 promise_txt = (ar or {}).get("promise", "")
@@ -644,6 +669,9 @@ class SimPulseStore(object):
                     "mode": reply_mode,
                     "emotion": (ar or {}).get("emotion", "happy"),
                     "action": (ar or {}).get("action", "none"),
+                    "actionAttempted": (ar or {}).get("actionAttempted") or ((action_outcome or {}).get("action") if action_outcome else None),
+                    "actionConfirmed": (ar or {}).get("actionConfirmed") if (ar and "actionConfirmed" in ar) else ((action_outcome or {}).get("confirmed") if action_outcome else None),
+                    "actionFailedReason": (ar or {}).get("actionFailedReason") or ((action_outcome or {}).get("reasonText") if (action_outcome and not action_outcome.get("confirmed")) else ""),
                     "friendshipDelta": (ar or {}).get("friendshipDelta", 0),
                     "romanceDelta": (ar or {}).get("romanceDelta", 0),
                     "newFact": (ar or {}).get("newFact", ""),

@@ -969,8 +969,9 @@
     openProfileModal(sim, opts) {
       const o = opts || {};
       this.closeSimMenu(false);
+      const targetSim = sim || this.state.game.activeSim;
       this.ui.profileModal = {
-        sim: sim || this.state.game.activeSim,
+        sim: targetSim,
         tab: o.tab || 'thoughts',
         selectedLinkSimId: null,
         diaryPairSimId: null,
@@ -983,8 +984,38 @@
         subView: o.subView || null,
         photoMemory: o.photoMemory || null,
         storyChosen: null,
+        storyResultText: '',
+        profileRelations: null,
+        relationsLoading: false,
       };
       this.renderProfileModal();
+      if (targetSim && targetSim.id) {
+        this.loadProfileRelations(targetSim.id);
+      }
+    },
+
+    async loadProfileRelations(simId) {
+      const sid = String(simId || '');
+      if (!sid || !this.ui.profileModal) return;
+      this.ui.profileModal.relationsLoading = true;
+      if (this.ui.profileModal.tab === 'links') this.renderProfileModal();
+      try {
+        const res = await B.apiGet('/api/sim/relations?simId=' + encodeURIComponent(sid));
+        if (this.ui.profileModal && String((this.ui.profileModal.sim || {}).id || '') === sid) {
+          this.ui.profileModal.relationsLoading = false;
+          if (res && res.ok) {
+            this.ui.profileModal.profileRelations = { simId: sid, subject: res.subject, links: res.links || [] };
+          } else {
+            this.ui.profileModal.profileRelations = { simId: sid, links: [] };
+          }
+          if (this.ui.profileModal.tab === 'links') this.renderProfileModal();
+        }
+      } catch (e) {
+        if (this.ui.profileModal) {
+          this.ui.profileModal.relationsLoading = false;
+          if (this.ui.profileModal.tab === 'links') this.renderProfileModal();
+        }
+      }
     },
 
     async openSayModal(targets, step) {
@@ -1717,9 +1748,12 @@
         const pid = btn.getAttribute('data-id');
         const sid = btn.getAttribute('data-sim');
         const val = btn.getAttribute('data-val');
-        await B.apiPost('/api/promises/status', { promiseId: pid, simId: sid, status: val });
+        const pRes = await B.apiPost('/api/promises/status', { promiseId: pid, simId: sid, status: val });
         await app.refreshState();
-        app.showToast('Обещание', val === 'kept' ? 'Выполнено! (+5 к дружбе)' : 'Нарушено (-5 к дружбе)');
+        const appliedD = (pRes && typeof pRes.appliedFriendshipDelta === 'number') ? pRes.appliedFriendshipDelta : 0;
+        const deltaHint = appliedD ? ` (${appliedD > 0 ? '+' : ''}${appliedD} к дружбе)` : '';
+        const msg = val === 'kept' ? `Отмечено выполненным${deltaHint}` : (val === 'cancelled' ? 'План отменён' : `Статус обновлён${deltaHint}`);
+        app.showToast('Обещания и планы', msg);
         if (app.ui.profileModal) app.renderProfileModal();
         break;
       }
@@ -2203,11 +2237,16 @@
         break;
       case 'profile-tab':
         if (app.ui.profileModal) {
-          app.ui.profileModal.tab = btn.getAttribute('data-val');
+          const newTab = btn.getAttribute('data-val');
+          app.ui.profileModal.tab = newTab;
           app.ui.profileModal.subView = null;
           app.ui.profileModal.selectedDiaryId = null;
           app.ui.profileModal.selectedThought = null;
+          app.ui.profileModal.selectedLinkSimId = null;
           app.renderProfileModal();
+          if (newTab === 'links' && app.ui.profileModal.sim && app.ui.profileModal.sim.id) {
+            app.loadProfileRelations(app.ui.profileModal.sim.id);
+          }
         }
         break;
       case 'profile-sub-back':
@@ -2224,7 +2263,8 @@
         if (app.ui.profileModal) {
           app.ui.profileModal.subView = 'story_choice';
           app.ui.profileModal.storyChosen = null;
-          app.ui.profileModal.storyData = { title: 'Создаём сюжетный момент…', prompt: 'Подбираем сцену на основе характера и дневника персонажа…', choices: [] };
+          app.ui.profileModal.storyResultText = '';
+          app.ui.profileModal.storyData = { title: 'Создаём сюжетный момент…', proposal: 'Подбираем сцену на основе характера, отношений и контекста…', choices: [] };
           app.renderProfileModal();
           const stRes = await B.apiPost('/api/ai/story', { targetSim: app.ui.profileModal.sim });
           if (app.ui.profileModal && stRes && stRes.moment) {
@@ -2234,7 +2274,33 @@
         }
         break;
       case 'story-pick':
-        if (app.ui.profileModal) { app.ui.profileModal.storyChosen = btn.getAttribute('data-val'); app.renderProfileModal(); }
+        if (app.ui.profileModal && app.ui.profileModal.storyData) {
+          const idx = parseInt(btn.getAttribute('data-idx') || '0', 10);
+          const st = app.ui.profileModal.storyData;
+          const ch = Array.isArray(st.choices) ? st.choices[idx] : null;
+          const lbl = ch ? (typeof ch === 'string' ? ch : (ch.label || 'Выбор')) : (btn.getAttribute('data-val') || 'Выбор');
+          app.ui.profileModal.storyChosen = lbl;
+          app.ui.profileModal.storyResultText = 'Применяем выбор в игре…';
+          app.renderProfileModal();
+          try {
+            const cRes = await B.apiPost('/api/story/choose', {
+              choice: (typeof ch === 'object' && ch) ? ch : { label: lbl, effectType: 'decline' },
+              moment: st,
+              simId: st.proposerId || (app.ui.profileModal.sim && app.ui.profileModal.sim.id) || '',
+              simName: st.proposerName || (app.ui.profileModal.sim && app.ui.profileModal.sim.name) || '',
+            });
+            if (app.ui.profileModal) {
+              app.ui.profileModal.storyResultText = (cRes && cRes.resultText) || 'Выбор применён.';
+              app.renderProfileModal();
+            }
+            await app.refreshState();
+          } catch (e) {
+            if (app.ui.profileModal) {
+              app.ui.profileModal.storyResultText = 'Выбор сохранён локально.';
+              app.renderProfileModal();
+            }
+          }
+        }
         break;
       case 'profile-open-photo-mem': {
         const ph = (app.state.photos || []).find(p => p.inMemory) || (app.state.photos || [])[0];
