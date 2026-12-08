@@ -177,10 +177,11 @@ function createServer(opts = {}) {
             targetSim: t,
             activeSim: body.activeSim || { name: 'Игрок' },
             lotName: body.lotName || '',
+            history: Array.isArray(body.history) ? body.history : [],
             userText: body.text || '',
             topic: body.topic || '',
             tone: body.tone || '',
-            scene: body.scene || {},
+            scene: { ...(body.scene || {}), scheduledVisits: body.scheduledVisits || (body.scene && body.scene.scheduledVisits) || [] },
           });
           llmTotal += (r.latencyMs || 0);
           prepTotal += (r.prepMs || 0);

@@ -2,6 +2,7 @@
 import json
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -266,50 +267,231 @@ class SimPulseStore(object):
             self.save()
             return dict(self.data["settings"])
 
-    def _generate_local_reply(self, sim_name, text, context="phone", mood="", gender=None, active_gender=None):
-        low = (text or "").lower()
+    def _extract_mentioned_time(self, text):
+        low = str(text or "").lower()
+        m_hm = re.search(r"(?:^|[\s,(])(?:в|к|на|около|до|at)?\s*(\d{1,2})\s*[:.]\s*(\d{2})(?:\b|$)", low)
+        if m_hm:
+            h, mi = int(m_hm.group(1)), int(m_hm.group(2))
+            if 0 <= h <= 23 and 0 <= mi <= 59:
+                return "{:02d}:{:02d}".format(h, mi)
+        m_h = re.search(r"(?:^|[\s,(])(?:в|к|на|около)\s*(\d{1,2})\s*(?:час\w*|ч\b)?(?:\s*(утра|дня|вечера|ночи))?(?:\b|$)", low)
+        if m_h:
+            h = int(m_h.group(1))
+            p = (m_h.group(2) or "").strip()
+            if 0 <= h <= 23:
+                if (p == "вечера" and 1 <= h <= 11) or (p == "дня" and 1 <= h <= 6):
+                    h += 12
+                elif p == "ночи" and h == 12:
+                    h = 0
+                return "{:02d}:00".format(h)
+        if "вечером" in low:
+            return "вечером"
+        if "утром" in low:
+            return "утром"
+        if "днём" in low or "днем" in low:
+            return "днём"
+        if "завтра" in low:
+            return "завтра"
+        return ""
+
+    def _pick_non_repeating(self, options, recent_replies=None, seed_str=""):
+        recent_norm = set(str(r or "").strip().lower() for r in (recent_replies or []))
+        fresh = [opt for opt in options if str(opt).strip().lower() not in recent_norm]
+        pool = fresh if fresh else options
+        h = 0
+        s = str(seed_str or "") + "|" + str(len(recent_replies or []))
+        for ch in s:
+            h = ((h * 31) + ord(ch)) & 0x7FFFFFFF
+        return pool[h % len(pool)]
+
+    def get_pair_history(self, sim_id, limit=10):
+        """Returns recent chronological dialogue strictly for one Sim (non-demo, excluding system cards)."""
+        sid = str(sim_id or "").strip()
+        if not sid:
+            return []
+        out = []
+        with self.lock:
+            dm_th = self.data.get("threads", {}).get("dm_" + sid)
+            if isinstance(dm_th, dict):
+                for m in (dm_th.get("messages") or []):
+                    if not isinstance(m, dict):
+                        continue
+                    if m.get("senderId") == "system" or m.get("type") == "system_visit":
+                        continue
+                    txt = str(m.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    out.append({
+                        "senderId": "active" if m.get("senderId") == "active" else sid,
+                        "senderName": m.get("senderName") or "",
+                        "text": txt,
+                        "ts": int(m.get("ts") or 0),
+                    })
+            for d in (self.data.get("diary") or []):
+                if not isinstance(d, dict) or d.get("isDemo"):
+                    continue
+                if d.get("source") != "lot":
+                    continue
+                sids = [str(x) for x in (d.get("simIds") or [])]
+                if sid not in sids:
+                    continue
+                u_txt = str(d.get("text") or "").strip()
+                r_txt = str(d.get("replyText") or "").strip()
+                if not u_txt or u_txt.startswith("(Автономн"):
+                    continue
+                ts = int(d.get("timestamp") or 0)
+                out.append({"senderId": "active", "senderName": "Игрок", "text": u_txt, "ts": ts})
+                if r_txt:
+                    out.append({"senderId": sid, "senderName": d.get("replyAuthor") or "", "text": r_txt, "ts": ts + 1})
+        out.sort(key=lambda x: x.get("ts", 0))
+        return out[-limit:]
+
+    def get_recent_sim_replies(self, sim_id, limit=6):
+        hist = self.get_pair_history(sim_id, limit=limit * 2)
+        return [m["text"] for m in hist if m.get("senderId") != "active"][-limit:]
+
+    def _generate_local_reply(self, sim_name, text, context="phone", mood="", gender=None, active_gender=None, scheduled_visits=None, recent_replies=None):
+        raw = str(text or "").strip()
+        low = raw.lower()
         g = ru_grammar.resolve_gender(gender)
         ag = ru_grammar.resolve_gender(active_gender)
-        if any(w in low for w in ["привет", "здравств", "хай", "добрый"]):
+        active_visits = list(scheduled_visits or [])
+        seed = "{}:{}".format(sim_name or "", raw)
+
+        # 1) Active scheduled visit follow-up
+        if active_visits and re.search(r"жду|скоро|прид[её]ш|во\s+сколько|не\s+забуд|готов|где\s+ты|выходиш", low):
+            v = active_visits[0]
+            if v.get("status") == "arrived":
+                return "Я уже на месте, прямо на участке! Давай пообщаемся."
+            return "Уже собираюсь! Как и договорились — буду {} ({}).".format(
+                v.get("displayWhen") or "скоро",
+                v.get("locationLabel") or "у тебя дома",
+            )
+
+        # 2) Visit / home invitation (checked BEFORE greetings so "Привет, приходи домой к 17:00" accepts!)
+        if re.search(r"приход\w*|заход\w*|заглян\w*|приезжа\w*|приед\w*|в\s+гост\w*|ко\s+мне|к\s+себе|домой|приглаш\w*|на\s+чай|на\s+кофе|на\s+ужин", low):
+            when = self._extract_mentioned_time(raw)
+            is_home = bool(re.search(r"домой|ко\s+мне|к\s+себе|у\s+меня|в\s+гост", low))
+            place_part = " к тебе домой" if is_home else ""
+            time_part = (" к " + when) if (when and any(c.isdigit() for c in when)) else ((" " + when) if when else "")
             opts = [
-                ru_grammar.pick(g, "Привет! Рад тебя слышать. Как проходит твой день?", "Привет! Рада тебя слышать. Как проходит твой день?", "Привет! Здорово, что мы на связи. Как проходит твой день?"),
-                ru_grammar.pick(g, "Привет! Только что вспоминал о тебе — какие планы на сегодня?", "Привет! Только что вспоминала о тебе — какие планы на сегодня?", "Привет! Как раз время поболтать — какие планы на сегодня?"),
-                "Добрый день! У меня отличное настроение, рассказывай новости.",
+                "С удовольствием! Обязательно приду{}{}, договорились.".format(place_part, time_part),
+                ru_grammar.pick(
+                    g,
+                    "Отличная идея — я согласен! Буду{}{}.".format(place_part, time_part),
+                    "Отличная идея — я согласна! Буду{}{}.".format(place_part, time_part),
+                    "Отличная идея! Буду{}{}.".format(place_part, time_part),
+                ),
             ]
-        elif any(w in low for w in ["как дела", "как ты", "что нового"]):
+            return self._pick_non_repeating(opts, recent_replies, seed)
+
+        # 3) Farewell
+        if re.search(r"пока\b|до\s+встречи|увидимся|спокойной\s+ночи|мне\s+пора|до\s+завтра|прощай", low):
             opts = [
-                "Всё замечательно! Наслаждаюсь спокойной атмосферой и строю планы на вечер.",
-                "Потихоньку! Много дел, но на хороший разговор время всегда найдётся.",
-                ru_grammar.pick(ag, "Лучше не бывает — особенно теперь, когда ты написал!", "Лучше не бывает — особенно теперь, когда ты написала!", "Лучше не бывает — особенно приятно получить твоё сообщение!"),
+                "До скорого! Напиши, когда снова будет свободная минутка.",
+                "Береги себя! Увидимся совсем скоро.",
+                ru_grammar.pick(g, "Пока! Рад был пообщаться.", "Пока! Рада была пообщаться.", "Пока! Хорошо пообщались."),
             ]
-        elif any(w in low for w in ["кофе", "встрет", "приглаш", "гулят", "гости", "вечер"]):
-            opts = [
-                "Звучит здорово! Я с удовольствием присоединюсь, как только освобожусь.",
-                "Отличная идея! Давай пересечёмся поближе к вечеру.",
-                ru_grammar.pick(ag, "Я только за! Напиши, когда будешь готов.", "Я только за! Напиши, когда будешь готова.", "Я только за! Напиши, когда будет удобно."),
-            ]
-        elif "?" in low:
-            opts = [
-                "Хороший вопрос! Мне кажется, стоит попробовать и посмотреть, что выйдет.",
-                ru_grammar.pick(g, "Если честно, я как раз об этом думал. А ты как считаешь?", "Если честно, я как раз об этом думала. А ты как считаешь?", "Если честно, эта мысль мне очень близка. А ты как считаешь?"),
-                "Думаю, всё сложится удачно — главное не торопиться.",
-            ]
-        else:
-            if context == "lot":
+            return self._pick_non_repeating(opts, recent_replies, seed)
+
+        # 4) Gratitude / apology
+        if re.search(r"спасибо|благодар|извини|прости", low):
+            if re.search(r"извини|прости", low):
                 opts = [
-                    ru_grammar.pick(g, "Полностью с тобой согласен! Здесь и правда особая атмосфера.", "Полностью с тобой согласна! Здесь и правда особая атмосфера.", "Полностью поддерживаю! Здесь и правда особая атмосфера."),
-                    "Любопытная мысль. Расскажи подробнее, мне очень интересно!",
-                    "Ха, точно подмечено! Хорошо, что мы заговорили об этом сейчас.",
-                    "Приятно это слышать. Давай ещё немного поболтаем!",
+                    "Всё в порядке, не переживай! Главное, что мы разобрались.",
+                    "Ничего страшного, я не обижаюсь.",
                 ]
             else:
                 opts = [
-                    ru_grammar.pick(g, "Понял тебя! Звучит очень интересно, обязательно обсудим при встрече.", "Поняла тебя! Звучит очень интересно, обязательно обсудим при встрече.", "Звучит очень интересно, обязательно обсудим при встрече!"),
-                    ru_grammar.pick(g, "Спасибо за сообщение! Сохранил себе в заметки, чтобы не забыть.", "Спасибо за сообщение! Сохранила себе в заметки, чтобы не забыть.", "Спасибо за сообщение! Обязательно запомню."),
-                    "Вот это новости! Напиши потом, чем всё закончится.",
-                    ru_grammar.pick(g, "Согласен на все сто. Рад, что мы на связи!", "Согласна на все сто. Рада, что мы на связи!", "Полностью поддерживаю. Здорово, что мы на связи!"),
+                    ru_grammar.pick(g, "Всегда пожалуйста! Рад помочь.", "Всегда пожалуйста! Рада помочь.", "Всегда пожалуйста!"),
+                    "Не за что! Обращайся в любое время.",
                 ]
-        return random.choice(opts)
+            return self._pick_non_repeating(opts, recent_replies, seed)
+
+        # 5) Romance / compliment
+        if re.search(r"люблю|нравишься|красив|очароват|скучал|поцелу|свидан|обнят|милый|милая|прекрасн|потрясающ|отлично\s+выглядиш|хорошо\s+выглядиш|восхит", low):
+            opts = [
+                ru_grammar.pick(ag, "Ты меня прямо смутил… мне очень приятно это слышать!", "Ты меня прямо смутила… мне очень приятно это слышать!", "Как приятно это слышать!"),
+                "Умеешь же подобрать слова… от этого сразу становится теплее на душе.",
+                "Мне тоже очень хорошо рядом с тобой. Давай не терять этот момент.",
+            ]
+            return self._pick_non_repeating(opts, recent_replies, seed)
+
+        # 6) Conflict / negative emotion / tired
+        if re.search(r"злюсь|бесит|раздраж|грустн|устал|плохо|надоел|отстань|проблем|поссорил|обид|скучно|болит|тяжело|ужас", low):
+            if re.search(r"надоел|отстань|бесит|поссорил", low):
+                opts = [
+                    "Эй, давай не будем ругаться сгоряча. Расскажи спокойно, что не так.",
+                    "Понимаю, что ты на взводе, но мне тоже неприятно это слышать.",
+                ]
+            else:
+                opts = [
+                    "Сочувствую… расскажи, что именно случилось, я выслушаю.",
+                    "Похоже, день выдался непростой. Может, немного передохнём и отвлечёмся?",
+                    "Мне жаль, что так вышло. Хочешь, подумаем вместе, как всё исправить?",
+                ]
+            return self._pick_non_repeating(opts, recent_replies, seed)
+
+        # 7) Activities / food / hobbies / work / plans
+        if re.search(r"работ|карьер|уч[её]б|готов|еда|ужин|обед|завтрак|кофе|чай|фильм|кино|музык|игр|гулят|парк|вечер|выходн|планы|пойд[её]м|погул", low):
+            opts = [
+                "Звучит здорово! Мне нравится такой настрой — расскажи, как ты это себе представляешь.",
+                ru_grammar.pick(g, "Отличная тема! Я как раз недавно об этом задумывался — давай обсудим детали.", "Отличная тема! Я как раз недавно об этом задумывалась — давай обсудим детали.", "Отличная тема! Давай обсудим детали."),
+                "Поддерживаю! Если всё правильно спланировать, получится отличный день.",
+            ]
+            return self._pick_non_repeating(opts, recent_replies, seed)
+
+        # 8) Questions
+        if "?" in low or re.search(r"^(как|что|где|куда|когда|почему|зачем|кто)\b", low):
+            if re.search(r"как\s+дела|как\s+настроен|что\s+нового|как\s+ты(?:\s*[?!.]|$|\s+(?:себя|там|пожива|вообще))", low):
+                opts = [
+                    "В целом всё идёт своим чередом, а у тебя что нового?",
+                    "Неплохо! Как раз было бы здорово услышать, чем ты сегодня занимаешься.",
+                ]
+            elif re.search(r"что\s+делаеш|чем\s+занят|где\s+ты", low):
+                opts = [
+                    "Занимаюсь своими делами, но на разговор время нашлось. А у тебя какие планы?",
+                    "Наконец-то выкроил свободную минутку поболтать. Ты чем сейчас занят?",
+                ]
+            else:
+                opts = [
+                    "Интересный вопрос! Мне кажется, здесь стоит прислушаться к интуиции — а ты как думаешь?",
+                    ru_grammar.pick(g, "Если честно, я как раз об этом думал. А ты как считаешь?", "Если честно, я как раз об этом думала. А ты как считаешь?", "Если честно, эта мысль мне очень близка. А ты как считаешь?"),
+                    "Сложно сказать сразу, но звучит интригующе. Расскажи, почему ты об этом задумался?",
+                ]
+            return self._pick_non_repeating(opts, recent_replies, seed)
+
+        # 9) Pure greeting (ONLY if none of the specific intents matched)
+        if re.search(r"привет|здравств|хай|добрый|доброе\s+утро|добрый\s+вечер", low):
+            if context == "lot":
+                opts = [
+                    ru_grammar.pick(g, "Привет! Рад наконец поболтать с тобой вживую.", "Привет! Рада наконец поболтать с тобой вживую.", "Привет! Здорово наконец поболтать вживую."),
+                    "Привет! Как раз вовремя — чем сегодня занимаешься?",
+                ]
+            else:
+                opts = [
+                    ru_grammar.pick(g, "Привет! Рад тебя слышать. Как проходит твой день?", "Привет! Рада тебя слышать. Как проходит твой день?", "Привет! Как проходит твой день?"),
+                    "Привет! Что нового сегодня происходит?",
+                ]
+            return self._pick_non_repeating(opts, recent_replies, seed)
+
+        # 10) General varied statements (never a single repeating cliché)
+        if context == "lot":
+            opts = [
+                "Любопытный взгляд! Расскажи чуть подробнее, что тебя на эту мысль натолкнуло.",
+                ru_grammar.pick(g, "Понимаю, о чём ты. Я и сам недавно ловил себя на похожем ощущении.", "Понимаю, о чём ты. Я и сама недавно ловила себя на похожем ощущении.", "Понимаю, о чём ты — в этом точно есть смысл."),
+                "Ого, неожиданный поворот! И что ты планируешь делать дальше?",
+                "Интересно звучит. Давай обсудим это подробнее, пока есть время.",
+                "Хм, в твоих словах есть резон. Мне даже захотелось взглянуть на это с другой стороны.",
+            ]
+        else:
+            opts = [
+                ru_grammar.pick(g, "Понял тебя! Расскажи подробнее, как всё продвигается.", "Поняла тебя! Расскажи подробнее, как всё продвигается.", "Интересно! Расскажи подробнее, как всё продвигается."),
+                "Ничего себе! Напиши потом, чем всё обернётся.",
+                "Звучит любопытно — обязательно обсудим это подробнее при встрече.",
+                "Хорошая мысль! Мне нравится, как ты смотришь на вещи.",
+            ]
+        return self._pick_non_repeating(opts, recent_replies, seed)
 
     def send_chat_message(self, thread_id, participants, title, is_group, text, active_sim_name, game_time, lot_name, invite_card=None, attachment=None, simulate_error=False, ai_reply=None, ai_replies=None, active_sim_gender=None):
         with self.lock:
@@ -347,9 +529,16 @@ class SimPulseStore(object):
             incoming_list = ai_replies if (ai_replies and len(ai_replies) > 0) else ([ai_reply] if ai_reply else [])
             if not incoming_list and participants:
                 responder = participants[0] if not is_group else random.choice(participants)
+                r_sid = str(responder.get("id", ""))
+                prev_reps = [m.get("text", "") for m in th.get("messages", []) if m.get("senderId") not in ("active", "system") and m.get("type") != "system_visit"][-6:]
+                sched_v = [dict(v) for v in self.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning", "arrived") and str(v.get("simId", "")) == r_sid]
                 incoming_list = [{
                     "responder": responder,
-                    "text": self._generate_local_reply(responder.get("name", "Собеседник"), text, context="phone", gender=responder.get("gender"), active_gender=active_sim_gender),
+                    "text": self._generate_local_reply(
+                        responder.get("name", "Собеседник"), text, context="phone",
+                        gender=responder.get("gender"), active_gender=active_sim_gender,
+                        scheduled_visits=sched_v, recent_replies=prev_reps,
+                    ),
                     "mode": "fallback",
                 }]
 
@@ -357,7 +546,12 @@ class SimPulseStore(object):
                 responder = (item or {}).get("responder") or (participants[0] if participants else {"id": "demo", "name": "Собеседник"})
                 r_name = responder.get("name", "Собеседник")
                 r_id = str(responder.get("id", "demo"))
-                reply_text = (item or {}).get("text") or self._generate_local_reply(r_name, text, context="phone", gender=responder.get("gender"), active_gender=active_sim_gender)
+                prev_reps = [m.get("text", "") for m in th.get("messages", []) if m.get("senderId") not in ("active", "system") and m.get("type") != "system_visit"][-6:]
+                sched_v = [dict(v) for v in self.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning", "arrived") and str(v.get("simId", "")) == r_id]
+                reply_text = (item or {}).get("text") or self._generate_local_reply(
+                    r_name, text, context="phone", gender=responder.get("gender"),
+                    active_gender=active_sim_gender, scheduled_visits=sched_v, recent_replies=prev_reps,
+                )
                 reply_mode = (item or {}).get("mode", "fallback")
                 promise_txt = (item or {}).get("promise", "")
                 reply_msg = {
@@ -429,7 +623,15 @@ class SimPulseStore(object):
                 r_name = t.get("name", "Сим")
                 r_id = str(t.get("id", "demo"))
                 ar = by_sim.get(r_id)
-                reply_text = (ar or {}).get("text") or self._generate_local_reply(r_name, text, context="lot", gender=t.get("gender"), active_gender=active_sim_gender)
+                prev_reps = [
+                    d.get("replyText", "") for d in self.data.get("diary", [])
+                    if isinstance(d, dict) and not d.get("isDemo") and r_id in [str(x) for x in (d.get("simIds") or [])] and d.get("replyText")
+                ][:6]
+                sched_v = [dict(v) for v in self.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning", "arrived") and str(v.get("simId", "")) == r_id]
+                reply_text = (ar or {}).get("text") or self._generate_local_reply(
+                    r_name, text, context="lot", gender=t.get("gender"),
+                    active_gender=active_sim_gender, scheduled_visits=sched_v, recent_replies=prev_reps,
+                )
                 reply_mode = (ar or {}).get("mode", "fallback")
                 promise_txt = (ar or {}).get("promise", "")
                 if promise_txt:

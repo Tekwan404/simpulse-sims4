@@ -438,7 +438,10 @@ class SimPulseHTTPServer(object):
                     if parent.backend and not body.get("simulateError"):
                         with parent.store.lock:
                             existing = parent.store.data["threads"].get(tid, {})
-                            hist = list(existing.get("messages", []))[-10:]
+                            hist = [
+                                m for m in (existing.get("messages", []) or [])
+                                if isinstance(m, dict) and m.get("senderId") != "system" and m.get("type") != "system_visit"
+                            ][-10:]
                         payload = {
                             "threadId": tid,
                             "participants": parts,
@@ -456,7 +459,7 @@ class SimPulseHTTPServer(object):
                             "history": hist,
                         }
                         if is_grp and len(parts) >= 2:
-                            ai_res = parent.backend.post("/api/ai/group_chat", payload, timeout=28.0)
+                            ai_res = parent.backend.post("/api/ai/group_chat", payload, timeout=34.0)
                             if ai_res and ai_res.get("ok"):
                                 ai_replies = ai_res.get("replies")
                                 for rr in (ai_replies or []):
@@ -464,7 +467,7 @@ class SimPulseHTTPServer(object):
                                     if resp_sim.get("id") and (rr.get("friendshipDelta") or rr.get("romanceDelta")):
                                         rel_deltas.append((resp_sim.get("id"), rr.get("friendshipDelta", 0), rr.get("romanceDelta", 0)))
                         else:
-                            ai_res = parent.backend.post("/api/ai/chat", payload, timeout=22.0)
+                            ai_res = parent.backend.post("/api/ai/chat", payload, timeout=26.0)
                             if ai_res and ai_res.get("ok"):
                                 ai_reply = ai_res
                                 backend_timings = ai_res.get("timings") or {}
@@ -474,6 +477,16 @@ class SimPulseHTTPServer(object):
                                 if (f_d or r_d) and resp_sim.get("id"):
                                     rel_deltas.append((resp_sim.get("id"), f_d, r_d))
                     backend_ms = int((time.time() - t_bk0) * 1000)
+                    # Log AI outcome (ai vs fallback + reason) into SimPulseData/diagnostics.log
+                    if not body.get("simulateError"):
+                        ai_mode = (ai_reply or {}).get("mode", "local_fallback") if not is_grp else ("ai" if ai_replies else "local_fallback")
+                        ai_reason = (ai_reply or {}).get("fallbackReason", "") if ai_reply else ("backend_unreachable_or_timeout" if parent.backend else "no_backend")
+                        parent.bridge.log_diagnostic(
+                            "ai", "chat", ai_mode,
+                            "model={} latency={}ms reason={}".format((ai_reply or {}).get("model", ""), backend_ms, ai_reason or "ok"),
+                            "AI chat reply",
+                            {"simId": primary_sid, "threadId": tid, "historyLen": len(hist) if parent.backend else 0},
+                        )
                     t_st0 = time.time()
                     res = parent.store.send_chat_message(
                         thread_id=body.get("threadId", "default"),
@@ -497,11 +510,12 @@ class SimPulseHTTPServer(object):
                     if res.get("ok") and not is_grp and not body.get("simulateError"):
                         replies_list = res.get("replies") or []
                         first_reply_text = str(replies_list[0].get("text", "")) if replies_list else ""
+                        home_lot_label = lot_name if game.get("lot", {}).get("isHomeLot", False) else "Домашний участок"
                         parsed_inv = visits.parse_invitation(
                             body.get("text", ""),
                             clock_dict=game.get("clock", {}),
                             lot_name=lot_name,
-                            home_lot_name=lot_name,
+                            home_lot_name=home_lot_label,
                             invite_card=body.get("inviteCard"),
                         )
                         if parsed_inv is None:
@@ -515,7 +529,7 @@ class SimPulseHTTPServer(object):
                                         prev_m.get("text", ""),
                                         clock_dict=game.get("clock", {}),
                                         lot_name=lot_name,
-                                        home_lot_name=lot_name,
+                                        home_lot_name=home_lot_label,
                                         invite_card=prev_m.get("inviteCard"),
                                     )
                                     break
@@ -564,14 +578,21 @@ class SimPulseHTTPServer(object):
                             for sid, fd, rd in deltas:
                                 parent.bridge.apply_relationship_delta(sid, fd, rd)
                             if sv is not None:
-                                parent.bridge.show_native_notification(
-                                    "visit_sched_" + str(sv.get("id", "")),
-                                    "Визит запланирован",
-                                    "{} придёт {} ({}).".format(sv.get("simFirstName", "Сим"), sv.get("displayWhen", ""), sv.get("locationLabel", "")),
-                                    sim_id=sv.get("simId"),
-                                )
                                 if sv.get("isImmediate"):
-                                    parent.bridge.poll_scheduled_visits()
+                                    parent.bridge.show_native_notification(
+                                        "visit_sched_" + str(sv.get("id", "")),
+                                        "Приглашение отправлено",
+                                        "Ожидаем прибытия {} на участок.".format(sv.get("simFirstName", "Сим")),
+                                        sim_id=sv.get("simId"),
+                                    )
+                                    parent.bridge.poll_scheduled_visits(force_immediate=True)
+                                else:
+                                    parent.bridge.show_native_notification(
+                                        "visit_sched_" + str(sv.get("id", "")),
+                                        "Визит запланирован",
+                                        "{} придёт {} ({}).".format(sv.get("simFirstName", "Сим"), sv.get("displayWhen", ""), sv.get("locationLabel", "")),
+                                        sim_id=sv.get("simId"),
+                                    )
                             elif reps:
                                 r0 = reps[0]
                                 sid = str(r0.get("senderId", ""))
@@ -651,7 +672,7 @@ class SimPulseHTTPServer(object):
                         visit_status="summoning",
                         game_time=game_time,
                     )
-                    parent._run_on_main_async(parent.bridge.poll_scheduled_visits)
+                    parent._run_on_main_async(lambda: parent.bridge.poll_scheduled_visits(force_immediate=True))
                     self._send_json({"ok": True, "visit": sv})
                     return
 
@@ -728,6 +749,9 @@ class SimPulseHTTPServer(object):
 
                     ai_replies = None
                     backend_timings = {}
+                    primary_lot_sid = str(valid_targets[0].get("id", "")) if (valid_targets and isinstance(valid_targets[0], dict)) else ""
+                    lot_pair_hist = parent.store.get_pair_history(primary_lot_sid, limit=10) if primary_lot_sid else []
+                    lot_active_visits = parent.store.get_active_visits_for_sim(primary_lot_sid) if primary_lot_sid else []
                     t_bk0 = time.time()
                     if parent.backend:
                         ai_res = parent.backend.post("/api/ai/lot", {
@@ -738,15 +762,25 @@ class SimPulseHTTPServer(object):
                             "activeSim": game.get("activeSim", {}),
                             "gameTime": game_time,
                             "lotName": lot_name,
+                            "history": lot_pair_hist,
+                            "scheduledVisits": lot_active_visits,
                             "scene": {
                                 "timeOfDay": game.get("clock", {}).get("timeOfDay", ""),
                                 "nearbySims": game.get("lot", {}).get("nearbySims", []),
+                                "scheduledVisits": lot_active_visits,
                             },
-                        }, timeout=22.0)
+                        }, timeout=26.0)
                         if ai_res and ai_res.get("ok"):
                             ai_replies = ai_res.get("replies")
                             backend_timings = ai_res.get("timings") or {}
                     backend_ms = int((time.time() - t_bk0) * 1000)
+                    first_lot_rep = (ai_replies[0] if (ai_replies and len(ai_replies) > 0) else {}) or {}
+                    parent.bridge.log_diagnostic(
+                        "ai", "lot", first_lot_rep.get("mode", "local_fallback"),
+                        "model={} latency={}ms reason={}".format(first_lot_rep.get("model", ""), backend_ms, first_lot_rep.get("fallbackReason", "") or ("ok" if ai_replies else "backend_unreachable_or_timeout")),
+                        "AI lot reply",
+                        {"simId": primary_lot_sid, "historyLen": len(lot_pair_hist)},
+                    )
 
                     res = parent.store.send_lot_say(
                         targets=valid_targets,

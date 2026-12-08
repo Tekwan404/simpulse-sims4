@@ -63,6 +63,19 @@ class BackendLauncher(object):
                 return False
             env = dict(os.environ)
             env["SIMPULSE_PORT"] = str(self.port)
+            try:
+                from simpulse.paths import get_ts4_docs_dir
+                docs = get_ts4_docs_dir()
+                data_dir = os.path.join(docs, "SimPulseData")
+                os.makedirs(data_dir, exist_ok=True)
+                target_db = os.path.join(data_dir, "simpulse.db")
+                if not os.path.isfile(target_db):
+                    legacy_db = os.path.join(os.path.dirname(os.path.dirname(server_js)), "data", "simpulse.db")
+                    if os.path.isfile(legacy_db):
+                        shutil.copy2(legacy_db, target_db)
+                env["SIMPULSE_DB_PATH"] = target_db
+            except Exception:
+                pass
             creation_flags = 0x08000000  # CREATE_NO_WINDOW
             self._proc = subprocess.Popen(
                 [node_exe, server_js],

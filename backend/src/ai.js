@@ -76,7 +76,7 @@ class SimPulseAI {
 
     const t0 = Date.now();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), opts.timeoutMs || 22000);
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs || 20000);
 
     try {
       const res = await fetch(url, {
@@ -176,7 +176,9 @@ class SimPulseAI {
     const factsLines = recall.facts.map(f => `- ${f.text}`).join('\n');
     const activeSaidVerb = ru.pick(activeSim, 'сказал', 'сказала', 'написал');
     const simRepliedVerb = ru.pick(sim, 'ответил', 'ответила', 'ответ');
-    const realDiary = (recall.diary || []).filter(d => !d.isDemo && d.text && !String(d.text).startsWith('(Автономн'));
+    const realDiary = (recall.diary || []).filter(d =>
+      !d.isDemo && d.text && !String(d.text).startsWith('(Автономн') && d.mode !== 'fallback'
+    );
     const memLines = realDiary.map(d =>
       `- [${d.source === 'phone' ? 'Телефон' : 'На участке'}] ${d.gameTime || ''}: ${activeSim.firstName || 'Игрок'} (${activeSaidVerb}): «${d.text}» → Ты (${simRepliedVerb}): «${d.replyText || ''}»`
     ).join('\n');
@@ -189,7 +191,7 @@ class SimPulseAI {
       if (v.status === 'summoning') {
         return `- ВИЗИТ СЕЙЧАС: ты уже в пути на участок (${v.locationLabel || 'в гости'}). НЕ пиши, что сидишь дома!`;
       }
-      return `- ЗАПЛАНИРОВАННЫЙ ВИЗИТ (ОБЯЗАТЕЛЬНО ПОМНИ): ты уже ${verb} прийти в гости (${v.locationLabel || 'домой'}) — ${v.displayWhen || ''}. НЕ переспрашивай время и место и учитывай этот план в ответах (например, на «жду тебя»).`;
+      return `- УЖЕ СОГЛАСОВАННЫЙ ПЛАН ВИЗИТА (ОБЯЗАТЕЛЬНО ПОМНИ): ты уже ${verb} прийти в гости (${v.locationLabel || 'домой'}) — ${v.displayWhen || ''}. НЕ переспрашивай время и место и учитывай этот план в ответах.`;
     }).join('\n');
     const rumorLines = rumors.map(r => `- ${r.summary}`).join('\n');
     const promiseLines = pendingPromises.map(p => `- ${p.title}`).join('\n');
@@ -321,36 +323,241 @@ class SimPulseAI {
     } catch (e) {}
   }
 
-  _fallbackReply(targetSim, text, context, activeSim, scene = {}) {
+  _buildDialogueMessages(sys, history, userText, isGroup) {
+    const messages = [{ role: 'system', content: sys }];
+    const cleanHistory = (Array.isArray(history) ? history : []).filter(h =>
+      h && h.text && h.senderId !== 'system' && h.type !== 'system_visit'
+    ).slice(-10);
+    for (const h of cleanHistory) {
+      const isUser = h.senderId === 'active';
+      const content = isUser
+        ? String(h.text).trim()
+        : (isGroup && h.senderName ? `${h.senderName}: ${String(h.text).trim()}` : String(h.text).trim());
+      if (!content) continue;
+      messages.push({ role: isUser ? 'user' : 'assistant', content });
+    }
+    const cleanUserText = String(userText || '').trim();
+    const lastMsg = messages[messages.length - 1];
+    if (!(lastMsg && lastMsg.role === 'user' && lastMsg.content === cleanUserText)) {
+      messages.push({ role: 'user', content: cleanUserText });
+    }
+    return messages;
+  }
+
+  _extractRecentReplies(history) {
+    return (Array.isArray(history) ? history : [])
+      .filter(h => h && h.text && h.senderId !== 'active' && h.senderId !== 'system' && h.type !== 'system_visit')
+      .map(h => String(h.text).trim())
+      .slice(-6);
+  }
+
+  _extractMentionedTime(text) {
     const low = String(text || '').toLowerCase();
+    const mHm = low.match(/(?:^|[\s,(])(?:в|к|на|около|до|at)?\s*(\d{1,2})\s*[:.]\s*(\d{2})(?:\b|$)/);
+    if (mHm) {
+      const h = parseInt(mHm[1], 10);
+      const mi = parseInt(mHm[2], 10);
+      if (h >= 0 && h <= 23 && mi >= 0 && mi <= 59) {
+        return `${String(h).padStart(2, '0')}:${String(mi).padStart(2, '0')}`;
+      }
+    }
+    const mH = low.match(/(?:^|[\s,(])(?:в|к|на|около)\s*(\d{1,2})\s*(?:час\w*|ч\b)?(?:\s*(утра|дня|вечера|ночи))?(?:\b|$)/);
+    if (mH) {
+      let h = parseInt(mH[1], 10);
+      const p = (mH[2] || '').trim();
+      if (h >= 0 && h <= 23) {
+        if ((p === 'вечера' && h >= 1 && h <= 11) || (p === 'дня' && h >= 1 && h <= 6)) h += 12;
+        else if (p === 'ночи' && h === 12) h = 0;
+        return `${String(h).padStart(2, '0')}:00`;
+      }
+    }
+    if (low.includes('вечером')) return 'вечером';
+    if (low.includes('утром')) return 'утром';
+    if (low.includes('днём') || low.includes('днем')) return 'днём';
+    if (low.includes('завтра')) return 'завтра';
+    return '';
+  }
+
+  _pickNonRepeating(options, recentReplies = [], seedStr = '') {
+    const recentNorm = new Set((recentReplies || []).map(r => String(r || '').trim().toLowerCase()));
+    const fresh = options.filter(opt => !recentNorm.has(String(opt).trim().toLowerCase()));
+    const pool = fresh.length ? fresh : options;
+    let h = 0;
+    const s = String(seedStr || '') + '|' + String((recentReplies || []).length);
+    for (let i = 0; i < s.length; i++) {
+      h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+    }
+    return pool[Math.abs(h) % pool.length];
+  }
+
+  _fallbackReply(targetSim, text, context, activeSim, scene = {}, recentReplies = []) {
+    const raw = String(text || '').trim();
+    const low = raw.toLowerCase();
     const g = ru.resolveGender(targetSim);
     const ag = ru.resolveGender(activeSim);
     const activeVisits = (scene && Array.isArray(scene.scheduledVisits)) ? scene.scheduledVisits : [];
-    if (activeVisits.length && /жду|скоро|прид[её]ш|во\s+сколько|не\s+забуд|готов|где\s+ты/.test(low)) {
+    const seed = `${targetSim && targetSim.id || ''}:${raw}`;
+
+    // 1) Active scheduled visit follow-up
+    if (activeVisits.length && /жду|скоро|прид[её]ш|во\s+сколько|не\s+забуд|готов|где\s+ты|выходиш/.test(low)) {
       const v = activeVisits[0];
-      return `Уже собираюсь! Как и договорились — буду ${v.displayWhen || 'скоро'} (${v.locationLabel || 'у тебя дома'}).`;
+      if (v.status === 'arrived') {
+        return {
+          text: ru.pick(g, 'Я уже на месте, прямо на участке! Давай пообщаемся.', 'Я уже на месте, прямо на участке! Давай пообщаемся.', 'Я уже на участке!'),
+          visitAccepted: true,
+        };
+      }
+      return {
+        text: `Уже собираюсь! Как и договорились — буду ${v.displayWhen || 'скоро'} (${v.locationLabel || 'у тебя дома'}).`,
+        visitAccepted: true,
+      };
     }
-    if (/приход|заход|заглян|приезжа|в\s+гост|ко\s+мне|к\s+себе|домой|приглаш/.test(low)) {
-      return ru.pick(g, 'Согласен на все сто! Обязательно буду, как договорились.', 'Согласна на все сто! Обязательно буду, как договорились.', 'Договорились! Обязательно буду.');
+
+    // 2) Visit / home invitation (MUST be checked BEFORE greetings so "Привет, приходи домой к 17:00" works!)
+    if (/приход\w*|заход\w*|заглян\w*|приезжа\w*|приед\w*|в\s+гост\w*|ко\s+мне|к\s+себе|домой|приглаш\w*|на\s+чай|на\s+кофе|на\s+ужин/.test(low)) {
+      const when = this._extractMentionedTime(raw);
+      const isHome = /домой|ко\s+мне|к\s+себе|у\s+меня|в\s+гост/.test(low);
+      const placePart = isHome ? ' к тебе домой' : '';
+      const timePart = when ? (/\d/.test(when) ? ` к ${when}` : ` ${when}`) : '';
+      const opts = [
+        ru.pick(g,
+          `С удовольствием! Обязательно приду${placePart}${timePart}, договорились.`,
+          `С удовольствием! Обязательно приду${placePart}${timePart}, договорились.`,
+          `С удовольствием! Обязательно буду${placePart}${timePart}, договорились.`
+        ),
+        ru.pick(g,
+          `Отличная идея — я согласен! Буду${placePart}${timePart}.`,
+          `Отличная идея — я согласна! Буду${placePart}${timePart}.`,
+          `Отличная идея! Буду${placePart}${timePart}.`
+        ),
+      ];
+      return { text: this._pickNonRepeating(opts, recentReplies, seed), visitAccepted: true };
     }
-    if (/привет|здравств|хай|добрый/.test(low)) {
-      return context === 'lot'
-        ? ru.pick(g, 'Привет! Рад наконец поболтать с тобой вживую.', 'Привет! Рада наконец поболтать с тобой вживую.', 'Привет! Здорово наконец поболтать вживую.')
-        : 'Привет! Как проходит твой день?';
+
+    // 3) Farewell
+    if (/пока\b|до\s+встречи|увидимся|спокойной\s+ночи|мне\s+пора|до\s+завтра|прощай/.test(low)) {
+      const opts = [
+        'До скорого! Напиши, когда снова будет свободная минутка.',
+        'Береги себя! Увидимся совсем скоро.',
+        ru.pick(g, 'Пока! Рад был пообщаться.', 'Пока! Рада была пообщаться.', 'Пока! Хорошо пообщались.'),
+      ];
+      return { text: this._pickNonRepeating(opts, recentReplies, seed) };
     }
-    if (/кофе|встрет|гулят|парк|вечер/.test(low)) {
-      return 'Звучит отлично! С удовольствием встречусь.';
+
+    // 4) Gratitude / apology
+    if (/спасибо|благодар|извини|прости/.test(low)) {
+      if (/извини|прости/.test(low)) {
+        const opts = [
+          'Всё в порядке, не переживай! Главное, что мы разобрались.',
+          ru.pick(g, 'Ничего страшного, я не обижаюсь.', 'Ничего страшного, я не обижаюсь.', 'Всё хорошо, не бери в голову.'),
+        ];
+        return { text: this._pickNonRepeating(opts, recentReplies, seed) };
+      }
+      const opts = [
+        ru.pick(g, 'Всегда пожалуйста! Рад помочь.', 'Всегда пожалуйста! Рада помочь.', 'Всегда пожалуйста!'),
+        'Не за что! Обращайся в любое время.',
+      ];
+      return { text: this._pickNonRepeating(opts, recentReplies, seed) };
     }
-    if (low.includes('?')) {
-      return 'Хороший вопрос! Думаю, стоит попробовать — мне очень интересно, что из этого выйдет.';
+
+    // 5) Romance / compliment
+    if (/люблю|нравишься|красив|очароват|скучал|поцелу|свидан|обнят|милый|милая|прекрасн|потрясающ|отлично\s+выглядиш|хорошо\s+выглядиш|восхит/.test(low)) {
+      const opts = [
+        ru.pick(g, 'Ты меня прямо смутил… мне очень приятно это слышать!', 'Ты меня прямо смутила… мне очень приятно это слышать!', 'Как приятно это слышать! Сердце сразу забилось быстрее.'),
+        'Умеешь же подобрать слова… от этого сразу становится теплее на душе.',
+        'Мне тоже очень хорошо рядом с тобой. Давай не терять этот момент.',
+      ];
+      return { text: this._pickNonRepeating(opts, recentReplies, seed) };
     }
-    return context === 'lot'
-      ? 'Точно подмечено! Здесь и правда отличная атмосфера для разговора.'
-      : ru.pick(g,
-          ru.pick(ag, 'Понял тебя! Спасибо, что написал — обязательно продолжим эту тему.', 'Понял тебя! Спасибо, что написала — обязательно продолжим эту тему.', 'Понял тебя! Спасибо за сообщение — обязательно продолжим эту тему.'),
-          ru.pick(ag, 'Поняла тебя! Спасибо, что написал — обязательно продолжим эту тему.', 'Поняла тебя! Спасибо, что написала — обязательно продолжим эту тему.', 'Поняла тебя! Спасибо за сообщение — обязательно продолжим эту тему.'),
-          'Спасибо за сообщение — обязательно продолжим эту тему!'
-        );
+
+    // 6) Conflict / negative emotion / tired / problem
+    if (/злюсь|бесит|раздраж|грустн|устал|плохо|надоел|отстань|проблем|поссорил|обид|скучно|болит|тяжело|ужас/.test(low)) {
+      if (/надоел|отстань|бесит|поссорил/.test(low)) {
+        const opts = [
+          'Эй, давай не будем ругаться сгоряча. Расскажи спокойно, что не так.',
+          ru.pick(g, 'Понимаю, что ты на взводе, но мне тоже неприятно это слышать.', 'Понимаю, что ты на взводе, но мне тоже неприятно это слышать.', 'Давай сбавим тон и разберёмся спокойно.'),
+        ];
+        return { text: this._pickNonRepeating(opts, recentReplies, seed) };
+      }
+      const opts = [
+        'Сочувствую… расскажи, что именно случилось, я выслушаю.',
+        'Похоже, день выдался непростой. Может, немного передохнём и отвлечёмся?',
+        ru.pick(g, 'Мне жаль, что так вышло. Хочешь, подумаем вместе, как всё исправить?', 'Мне жаль, что так вышло. Хочешь, подумаем вместе, как всё исправить?', 'Держись — давай разберёмся с этим вместе.'),
+      ];
+      return { text: this._pickNonRepeating(opts, recentReplies, seed) };
+    }
+
+    // 7) Activities / food / hobbies / work / plans
+    if (/работ|карьер|уч[её]б|готов|еда|ужин|обед|завтрак|кофе|чай|фильм|кино|музык|игр|гулят|парк|вечер|выходн|планы|пойд[её]м|погул/.test(low)) {
+      const opts = [
+        'Звучит здорово! Мне нравится такой настрой — расскажи, как ты это себе представляешь.',
+        'Отличная тема! Я как раз недавно об этом задумывался — давай обсудим детали.',
+        'Поддерживаю! Если всё правильно спланировать, получится отличный день.',
+      ];
+      return { text: this._pickNonRepeating(opts, recentReplies, seed) };
+    }
+
+    // 8) Questions
+    if (low.includes('?') || /^(как|что|где|куда|когда|почему|зачем|кто)\b/.test(low)) {
+      if (/как\s+дела|как\s+настроен|что\s+нового|как\s+ты(?:\s*[?!.]|$|\s+(?:себя|там|пожива|вообще))/.test(low)) {
+        const moodNote = targetSim && targetSim.mood ? `Настроение сейчас: ${String(targetSim.mood).toLowerCase()}. ` : '';
+        const opts = [
+          `${moodNote}В целом всё идёт своим чередом, а у тебя что нового?`,
+          `${moodNote}Неплохо! Как раз было бы здорово услышать, чем ты сегодня занимаешься.`,
+        ];
+        return { text: this._pickNonRepeating(opts, recentReplies, seed) };
+      }
+      if (/что\s+делаеш|чем\s+занят|где\s+ты/.test(low)) {
+        const actNote = targetSim && targetSim.activity ? `Сейчас ${String(targetSim.activity).toLowerCase()}. ` : '';
+        const opts = [
+          `${actNote}А у тебя какие планы на ближайший час?`,
+          `${actNote}Наконец-то нашлась свободная минутка поболтать.`,
+        ];
+        return { text: this._pickNonRepeating(opts, recentReplies, seed) };
+      }
+      const opts = [
+        ru.pick(g, 'Интересный вопрос! Если честно, я бы выбрал более смелый вариант — а ты как думаешь?', 'Интересный вопрос! Если честно, я бы выбрала более смелый вариант — а ты как думаешь?', 'Интересный вопрос! Мне кажется, стоит рискнуть — а ты как думаешь?'),
+        'Хороший вопрос — мне кажется, здесь стоит прислушаться к интуиции.',
+        'Сложно сказать сразу, но звучит интригующе. Что тебя к этому подтолкнуло?',
+      ];
+      return { text: this._pickNonRepeating(opts, recentReplies, seed) };
+    }
+
+    // 9) Pure greeting (ONLY when no specific intent matched above)
+    if (/привет|здравств|хай|добрый|доброе\s+утро|добрый\s+вечер/.test(low)) {
+      const opts = context === 'lot'
+        ? [
+            ru.pick(g, 'Привет! Рад наконец поболтать с тобой вживую.', 'Привет! Рада наконец поболтать с тобой вживую.', 'Привет! Здорово наконец поболтать вживую.'),
+            'Привет! Как раз вовремя — чем сегодня занимаешься?',
+          ]
+        : [
+            'Привет! Как проходит твой день?',
+            ru.pick(g, 'Привет! Рад, что ты на связи. Что нового?', 'Привет! Рада, что ты на связи. Что нового?', 'Привет! Что нового?'),
+          ];
+      return { text: this._pickNonRepeating(opts, recentReplies, seed) };
+    }
+
+    // 10) General statement — varied, never repeating one static cliché
+    const lotGeneral = [
+      'Любопытный взгляд! Расскажи чуть подробнее, что тебя на эту мысль натолкнуло.',
+      ru.pick(g, 'Понимаю, о чём ты. Я и сам недавно ловил себя на похожем ощущении.', 'Понимаю, о чём ты. Я и сама недавно ловила себя на похожем ощущении.', 'Понимаю, о чём ты — в этом точно есть смысл.'),
+      'Ого, неожиданный поворот! И что ты планируешь делать дальше?',
+      'Интересно звучит. Давай обсудим это подробнее, пока есть время.',
+      ru.pick(g, 'Хм, в твоих словах есть резон. Мне даже захотелось взглянуть на это с другой стороны.', 'Хм, в твоих словах есть резон. Мне даже захотелось взглянуть на это с другой стороны.', 'В твоих словах определённо есть резон.'),
+      'Вот это новость! Не думал, что сегодня разговор зайдёт в такую сторону.',
+    ];
+    const phoneGeneral = [
+      ru.pick(g,
+        ru.pick(ag, 'Понял тебя! Расскажи подробнее, как всё продвигается.', 'Понял тебя! Расскажи подробнее, как всё продвигается.', 'Понял тебя! Расскажи подробнее.'),
+        ru.pick(ag, 'Поняла тебя! Расскажи подробнее, как всё продвигается.', 'Поняла тебя! Расскажи подробнее, как всё продвигается.', 'Поняла тебя! Расскажи подробнее.'),
+        'Интересно! Расскажи подробнее, как всё продвигается.'
+      ),
+      'Ничего себе! Напиши потом, чем всё обернётся.',
+      'Звучит любопытно — обязательно обсудим это подробнее при встрече.',
+      'Хорошая мысль! Мне нравится, как ты смотришь на вещи.',
+      'Услышал тебя! Если нужна компания или совет — я на связи.',
+    ];
+    return { text: this._pickNonRepeating(context === 'lot' ? lotGeneral : phoneGeneral, recentReplies, seed) };
   }
 
   _estimateRelationshipDelta(userText, replyText) {
@@ -377,18 +584,13 @@ class SimPulseAI {
       isGroup
         ? `Это групповой чат в телефоне (${groupMembers.map(m => m.name).join(', ')}). Отвечай от своего имени (${targetSim.name}) кратко (1-2 предложения), как в мессенджере.`
         : 'Это личная переписка в телефоне. Отвечай живо и кратко (1-3 предложения), как в современном мессенджере.',
-      'Если пользователь приглашает тебя в гости и уже указал место и время (например, «домой сегодня в 18:00») — не переспрашивай их повторно; если соглашаешься, подтверди чётко и укажи "visitAccepted":true.',
+      'ВАЖНО: Отвечай СТРОГО по смыслу последнего сообщения собеседника — отреагируй на его конкретный вопрос, приглашение, новость, эмоцию или тему. Запрещено игнорировать суть сообщения и отделываться общими фразами вроде «отличная атмосфера» или «рассказывай новости». Учитывай историю вашей пары и уже согласованные планы, не повторяй свои прошлые фразы.',
+      'Если пользователь приглашает тебя в гости и уже указал место и время (например, «домой сегодня в 17:00») — не переспрашивай их повторно; если соглашаешься, подтверди чётко (упомяни время/место) и укажи "visitAccepted":true.',
       'Верни СТРОГО JSON без markdown: {"reply":"текст ответа","emotion":"happy|flirty|inspired|playful|sad|angry|confident|tense|focused","friendshipDelta":число_от_-10_до_10,"romanceDelta":число_от_-8_до_10,"action":"none","newFact":"новый важный факт или пустая строка","promise":"договорённость/обещание о встрече или пустая строка","visitAccepted":true_или_false,"followUps":["короткий вариант ответа 1","вариант 2"]}.',
     ].join('\n\n');
 
-    const messages = [{ role: 'system', content: sys }];
-    for (const h of history.slice(-10)) {
-      messages.push({
-        role: h.senderId === 'active' ? 'user' : 'assistant',
-        content: h.senderId === 'active' ? h.text : `${h.senderName}: ${h.text}`,
-      });
-    }
-    messages.push({ role: 'user', content: userText });
+    const messages = this._buildDialogueMessages(sys, history, userText, isGroup);
+    const recentReplies = this._extractRecentReplies(history);
     const prepMs = Date.now() - tPrep0;
 
     const r = await this._callChatCompletions('chat', messages, { maxTokens: 340 });
@@ -398,11 +600,12 @@ class SimPulseAI {
       this._maybeAutoConsolidate(targetSim, activeSim);
       return { text: st.reply, ...st, mode: 'ai', model: r.model, latencyMs: r.latencyMs, prepMs };
     }
-    const fb = this._fallbackReply(targetSim, userText, 'phone', activeSim, scene);
-    const st = this._parseStructuredReply(fb, userText, 'phone');
+    const fbObj = this._fallbackReply(targetSim, userText, 'phone', activeSim, scene, recentReplies);
+    const st = this._parseStructuredReply(fbObj.text, userText, 'phone');
+    if (typeof fbObj.visitAccepted === 'boolean') st.visitAccepted = fbObj.visitAccepted;
     this._recordSideEffects(targetSim, activeSim, lotName, st);
-    this.db.logUsage({ endpoint: 'chat', model: 'local-fallback', mode: 'fallback', latencyMs: 1, ok: true });
-    return { text: st.reply, ...st, mode: 'fallback', fallbackReason: r.error, latencyMs: 1, prepMs };
+    this.db.logUsage({ endpoint: 'chat', model: 'local-fallback', mode: 'fallback', latencyMs: 1, ok: true, errorMsg: r.error || null });
+    return { text: st.reply, ...st, mode: 'fallback', fallbackReason: r.error || 'fallback', latencyMs: 1, prepMs };
   }
 
   async generateGroupChainReply({ participants = [], activeSim, lotName, history = [], userText, scene = {} }) {
@@ -485,7 +688,7 @@ class SimPulseAI {
     };
   }
 
-  async generateLotReply({ targetSim, activeSim, lotName, userText, topic = '', tone = '', scene = {} }) {
+  async generateLotReply({ targetSim, activeSim, lotName, history = [], userText, topic = '', tone = '', scene = {} }) {
     const tPrep0 = Date.now();
     const cfg = this.db.getConfig();
     const toneMap = {
@@ -501,14 +704,14 @@ class SimPulseAI {
       tone && toneMap[tone] ? toneMap[tone] : '',
       cfg.stylePrompt,
       'Это живой разговор лицом к лицу на участке. Ответ появится в облачке над головой сима (1-2 естественных предложения). Выбери уместное физическое действие в игре: none, hug, flirt, joke, argue, compliment или come_closer.',
-      'Верни СТРОГО JSON без markdown: {"reply":"текст реплики","emotion":"happy|flirty|inspired|playful|sad|angry|confident|tense|focused","friendshipDelta":число_от_-10_до_10,"romanceDelta":число_от_-8_до_10,"action":"none|hug|flirt|joke|argue|compliment|come_closer","newFact":"новый важный факт или пустая строка","promise":"договорённость/обещание или пустая строка","followUps":["вариант продолжения 1","вариант 2"]}.',
+      'ВАЖНО: Отвечай СТРОГО по смыслу последнего сообщения собеседника (отреагируй на его конкретный вопрос, предложение, новость или эмоцию). Запрещено игнорировать суть реплики и повторять шаблоны вроде «отличная атмосфера». Учитывай историю разговоров именно этой пары и уже согласованные планы.',
+      'Верни СТРОГО JSON без markdown: {"reply":"текст реплики","emotion":"happy|flirty|inspired|playful|sad|angry|confident|tense|focused","friendshipDelta":число_от_-10_до_10,"romanceDelta":число_от_-8_до_10,"action":"none|hug|flirt|joke|argue|compliment|come_closer","newFact":"новый важный факт или пустая строка","promise":"договорённость/обещание или пустая строка","visitAccepted":true_или_false,"followUps":["вариант продолжения 1","вариант 2"]}.',
     ].filter(Boolean).join('\n\n');
+    const messages = this._buildDialogueMessages(sys, history, userText, false);
+    const recentReplies = this._extractRecentReplies(history);
     const prepMs = Date.now() - tPrep0;
 
-    const r = await this._callChatCompletions('lot', [
-      { role: 'system', content: sys },
-      { role: 'user', content: userText },
-    ], { maxTokens: 320 });
+    const r = await this._callChatCompletions('lot', messages, { maxTokens: 320 });
 
     if (r.ok && r.text) {
       const st = this._parseStructuredReply(r.text, userText, 'lot');
@@ -516,11 +719,12 @@ class SimPulseAI {
       this._maybeAutoConsolidate(targetSim, activeSim);
       return { text: st.reply, ...st, mode: 'ai', model: r.model, latencyMs: r.latencyMs, prepMs };
     }
-    const fb = this._fallbackReply(targetSim, userText, 'lot', activeSim);
-    const st = this._parseStructuredReply(fb, userText, 'lot');
+    const fbObj = this._fallbackReply(targetSim, userText, 'lot', activeSim, scene, recentReplies);
+    const st = this._parseStructuredReply(fbObj.text, userText, 'lot');
+    if (typeof fbObj.visitAccepted === 'boolean') st.visitAccepted = fbObj.visitAccepted;
     this._recordSideEffects(targetSim, activeSim, lotName, st);
-    this.db.logUsage({ endpoint: 'lot', model: 'local-fallback', mode: 'fallback', latencyMs: 1, ok: true });
-    return { text: st.reply, ...st, mode: 'fallback', fallbackReason: r.error, latencyMs: 1, prepMs };
+    this.db.logUsage({ endpoint: 'lot', model: 'local-fallback', mode: 'fallback', latencyMs: 1, ok: true, errorMsg: r.error || null });
+    return { text: st.reply, ...st, mode: 'fallback', fallbackReason: r.error || 'fallback', latencyMs: 1, prepMs };
   }
 
   async generateAutonomousEvent({ kind, actorSim, activeSim, lotName, gameTime, hasHistory, pairHistory = [] }) {
