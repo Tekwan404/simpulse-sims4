@@ -56,6 +56,7 @@ DEFAULT_SETTINGS = {
     "language": "ru",
     "backendUrl": "http://127.0.0.1:41938",
     "bankLiveMode": True,
+    "wickedWhimsEnabled": False,
 }
 
 

@@ -215,9 +215,33 @@ class SimPulseAI {
     const conv = (scene && scene.conversationState) || {};
     const loc = (scene && scene.locationContext) || {};
     const actOut = (scene && scene.actionOutcome) || null;
+    const prevActOut = (scene && scene.previousActionOutcome) || null;
+    const elig = (scene && scene.romanticEligibility) || null;
     const sentiments = Array.isArray(sim.sentiments) && sim.sentiments.length
       ? sim.sentiments
       : (Array.isArray(conv.sentiments) ? conv.sentiments : []);
+
+    const familyParts = [];
+    if (sim.householdName) familyParts.push(`Семья/домохозяйство: ${sim.householdName}`);
+    if (sim.sameHousehold) familyParts.push('Вы живёте в одном доме');
+    if (sim.isSpouse) familyParts.push('Вы СУПРУГИ (в браке)');
+    else if (sim.isFiance) familyParts.push('Вы помолвлены');
+    if (sim.isInLove) familyParts.push('Вы влюблены друг в друга');
+    if (sim.kinshipRole) familyParts.push(`Родство: ${sim.kinshipRole}`);
+    const knownTraitsList = Array.isArray(sim.knownTraits) && sim.knownTraits.length ? sim.knownTraits : (Array.isArray(sim.traits) ? sim.traits : []);
+    const familyBlock = familyParts.length ? `Семья и статус пары: ${familyParts.join(' · ')}.` : '';
+
+    const romanticBlocked = (elig && elig.romanticAllowed === false) || Boolean(sim.isBloodRelated) || Boolean(sim.isMinor) || Boolean(activeSim && activeSim.isMinor) || sim.ageKey === 'UNKNOWN' || (activeSim && activeSim.ageKey === 'UNKNOWN');
+    const safetyBlock = [
+      romanticBlocked
+        ? `СТРОГОЕ ОГРАНИЧЕНИЕ БЕЗОПАСНОСТИ: Романтические и интимные действия/флирт между этими симами КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНЫ (${(elig && elig.reasonText) || 'возраст, родство или неизвестный тип связи'}). Ставь romanceDelta:0, не используй action:"flirt" и не переводи разговор в романтику.`
+        : '',
+      'ВАЖНО ПРО БЫТОВЫЕ ФРАЗЫ: Фразы вроде «пойдём к кроватке», «проверим кроватку», «пойдём в комнату» в семье или между родителем и ребёнком — обычная бытовая речь, НЕ повод для романтики.',
+    ].filter(Boolean).join('\n');
+
+    const prevActBlock = prevActOut && !prevActOut.confirmed && prevActOut.action
+      ? `ИТОГ ПРОШЛОГО ДЕЙСТВИЯ В ИГРЕ: предыдущая попытка «${prevActOut.action}» завершилась ${prevActOut.refused ? 'отказом' : (prevActOut.cancelled ? 'отменой' : 'недоступностью')} (${prevActOut.reasonText || 'игра не подтвердила действие'}). Учитывай это в текущей реплике и не делай вид, что оно состоялось.`
+      : '';
 
     const convBlock = [
       conv.label ? `Тон текущего разговора в игре: ${conv.label}.` : '',
@@ -251,17 +275,20 @@ class SimPulseAI {
       [sim.age ? `Возраст: ${sim.age}.` : '', genderHint, sim.career ? `Карьера: ${sim.career}.` : ''].filter(Boolean).join(' '),
       sim.mood ? `Текущее настроение: ${sim.mood}.` : '',
       this._formatNeedsHint(sim.needs),
-      traits ? `Черты характера: ${traits}.` : '',
+      traits ? `Известные черты характера: ${knownTraitsList.join(', ')}.` : (knownTraitsList.length ? `Известные черты характера: ${knownTraitsList.join(', ')}.` : ''),
       persona.goal ? `Твоя личная цель: ${persona.goal}.` : '',
       persona.secret ? (persona.canReveal ? `Твой личный секрет (ты доверяешь собеседнику и можешь аккуратно поделиться им): ${persona.secret}` : `У тебя есть личный секрет, но вы ещё недостаточно близки — храни его и не раскрывай.`) : '',
       sim.activity ? `Прямо сейчас в игре (${busyVerb}): ${sim.activity}.` : '',
       sim.bio ? `Биография: ${sim.bio}` : '',
-      `Собеседник: ${activeSim && activeSim.name ? activeSim.name : 'Активный сим'}${activeGenderHint}${activeSim && activeSim.mood ? ` (настроение: ${activeSim.mood})` : ''}.`,
+      `Собеседник: ${activeSim && activeSim.name ? activeSim.name : 'Активный сим'}${activeSim && activeSim.age ? ` (возраст: ${activeSim.age})` : ''}${activeGenderHint}${activeSim && activeSim.mood ? ` (настроение: ${activeSim.mood})` : ''}.`,
       (typeof sim.friendship === 'number')
         ? `Отношения: дружба ${sim.friendship}/100, романтика ${sim.romance ?? 0}/100${relBits ? ` (${relBits})` : ''}.`
         : `Отношения: ${sim.isAcquaintance ? 'знакомые' : 'незнакомцы (общих отношений ещё нет)'}${relBits ? ` (${relBits})` : ''}.`,
+      familyBlock,
+      safetyBlock,
       convBlock,
       spatialBlock,
+      prevActBlock,
       actionOutcomeBlock,
       visitContextLines ? `Актуальные планы визита:\n${visitContextLines}` : '',
       [lotName ? `Локация: ${lotName}.` : '', scene.timeOfDay ? `Время суток: ${scene.timeOfDay}.` : '', scene.nearbySims && scene.nearbySims.length ? `Рядом на участке: ${scene.nearbySims.join(', ')}.` : ''].filter(Boolean).join(' '),
@@ -322,15 +349,26 @@ class SimPulseAI {
     };
   }
 
-  _enforceStateAndActionGuards(targetSim, userText, scene, st) {
+  _enforceStateAndActionGuards(targetSim, userText, scene, st, activeSim = null) {
     const out = { ...st };
     const conv = (scene && scene.conversationState) || {};
     const actOut = (scene && scene.actionOutcome) || null;
+    const elig = (scene && scene.romanticEligibility) || null;
     const low = String(userText || '').toLowerCase();
     const isApology = /извини|прости|виноват|не\s+прав/.test(low);
     const fr = (targetSim && typeof targetSim.friendship === 'number') ? targetSim.friendship : null;
     const moodLow = String((targetSim && targetSim.mood) || '').toLowerCase();
     const isHurt = Boolean(conv.isHostileOrHurt) || (fr !== null && fr <= -15) || /сердит|злост|ярост/.test(moodLow);
+
+    // Strict age / kinship / unknown-relation safety guard
+    const romanticBlocked = (elig && elig.romanticAllowed === false)
+      || Boolean(targetSim && (targetSim.isBloodRelated || targetSim.isMinor || targetSim.ageKey === 'UNKNOWN'))
+      || Boolean(activeSim && (activeSim.isMinor || activeSim.ageKey === 'UNKNOWN'));
+    if (romanticBlocked) {
+      if (out.romanceDelta > 0) out.romanceDelta = 0;
+      if (out.action === 'flirt') out.action = 'none';
+      if (out.emotion === 'flirty') out.emotion = 'happy';
+    }
 
     if (isHurt && !isApology) {
       if (out.romanceDelta > 0) out.romanceDelta = 0;
@@ -703,13 +741,13 @@ class SimPulseAI {
 
     const r = await this._callChatCompletions('chat', messages, { maxTokens: 340 });
     if (r.ok && r.text) {
-      const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(r.text, userText, 'phone'));
+      const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(r.text, userText, 'phone'), activeSim);
       this._recordSideEffects(targetSim, activeSim, lotName, st, { gameTime: scene.gameTime, actionOutcome: scene.actionOutcome });
       this._maybeAutoConsolidate(targetSim, activeSim);
       return { text: st.reply, ...st, mode: 'ai', model: r.model, latencyMs: r.latencyMs, prepMs };
     }
     const fbObj = this._fallbackReply(targetSim, userText, 'phone', activeSim, scene, recentReplies);
-    const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(fbObj.text, userText, 'phone'));
+    const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(fbObj.text, userText, 'phone'), activeSim);
     if (typeof fbObj.visitAccepted === 'boolean') st.visitAccepted = fbObj.visitAccepted;
     if (fbObj.forceZeroDelta) { st.friendshipDelta = 0; st.romanceDelta = 0; st.action = 'none'; }
     this._recordSideEffects(targetSim, activeSim, lotName, st, { gameTime: scene.gameTime, actionOutcome: scene.actionOutcome });
@@ -823,13 +861,13 @@ class SimPulseAI {
     const r = await this._callChatCompletions('lot', messages, { maxTokens: 320 });
 
     if (r.ok && r.text) {
-      const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(r.text, userText, 'lot'));
+      const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(r.text, userText, 'lot'), activeSim);
       this._recordSideEffects(targetSim, activeSim, lotName, st, { gameTime: scene.gameTime, actionOutcome: scene.actionOutcome });
       this._maybeAutoConsolidate(targetSim, activeSim);
       return { text: st.reply, ...st, mode: 'ai', model: r.model, latencyMs: r.latencyMs, prepMs };
     }
     const fbObj = this._fallbackReply(targetSim, userText, 'lot', activeSim, scene, recentReplies);
-    const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(fbObj.text, userText, 'lot'));
+    const st = this._enforceStateAndActionGuards(targetSim, userText, scene, this._parseStructuredReply(fbObj.text, userText, 'lot'), activeSim);
     if (typeof fbObj.visitAccepted === 'boolean') st.visitAccepted = fbObj.visitAccepted;
     if (fbObj.forceZeroDelta) { st.friendshipDelta = 0; st.romanceDelta = 0; st.action = 'none'; }
     this._recordSideEffects(targetSim, activeSim, lotName, st, { gameTime: scene.gameTime, actionOutcome: scene.actionOutcome });
@@ -1118,6 +1156,28 @@ class SimPulseAI {
       proposal: result.proposal,
       choices: result.choices,
     };
+  }
+
+  async generateSceneLine({ speakerSim, partnerSim, lotName = '' }) {
+    const adultKeys = new Set(['YOUNGADULT', 'YOUNG_ADULT', 'ADULT', 'ELDER']);
+    const sAge = String((speakerSim && speakerSim.ageKey) || 'UNKNOWN').toUpperCase();
+    const pAge = String((partnerSim && partnerSim.ageKey) || 'UNKNOWN').toUpperCase();
+    if (!adultKeys.has(sAge) || !adultKeys.has(pAge) || (speakerSim && speakerSim.isBloodRelated)) {
+      return { ok: false, blocked: true, text: '' };
+    }
+    const sys = [
+      `Ты играешь роль взрослого персонажа The Sims 4 по имени ${(speakerSim && speakerSim.name) || 'Сим'}.`,
+      `Рядом твой близкий партнёр ${(partnerSim && partnerSim.name) || 'партнёр'} (${lotName || 'дома'}).`,
+      'Напиши ОДНУ короткую тёплую романтическую реплику в характере персонажа (до 10 слов) на русском языке. СТРОГО БЕЗ явных, грубых или анатомических описаний — только нежность и настроение.',
+    ].join('\n');
+    const r = await this._callChatCompletions('scene_line', [
+      { role: 'system', content: sys },
+      { role: 'user', content: 'Скажи короткую нежную реплику.' },
+    ], { maxTokens: 60, temperature: 0.85, timeoutMs: 8000 });
+    if (r.ok && r.text) {
+      return { ok: true, text: r.text.replace(/^["«]|["»]$/g, '').trim().slice(0, 110), mode: 'ai' };
+    }
+    return { ok: true, text: 'Мне так хорошо рядом с тобой…', mode: 'fallback' };
   }
 
   async summarizeRelationship({ targetSim, activeSim, diaryEntries = [] }) {

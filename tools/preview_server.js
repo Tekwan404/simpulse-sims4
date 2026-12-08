@@ -158,6 +158,26 @@ http.createServer((req, res) => {
     state.bank.transactions.unshift(tx);
     sendJson({ ok: true, duplicate: false, tx, funds: state.game.activeSim.funds, recipientName: c.name, reaction: `Ого, спасибо огромное за перевод §${amt}! Очень выручила!` });
   });
+  if (url.startsWith('/api/sim/profile')) {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const sid = u.searchParams.get('simId') || '';
+    const active = state.game.activeSim;
+    const found = (!sid || sid === active.id) ? active : state.game.contacts.find(c => c.id === sid);
+    if (!found) return sendJson({ ok: false, profile: null });
+    const enriched = Object.assign({
+      age: 'Молодой',
+      ageKey: 'YOUNGADULT',
+      isAdult: true,
+      isMinor: false,
+      householdName: 'Эрвин',
+      sameHousehold: found.id === 'sim_1',
+      isSpouse: found.id === 'sim_1',
+      isInLove: found.id === 'sim_1',
+      spouseName: found.id === 'sim_1' ? active.name : '',
+      knownTraits: found.traits || ['Весёлая', 'Добрая'],
+    }, found);
+    return sendJson({ ok: true, profile: enriched });
+  }
   if (url.startsWith('/api/sim/relations')) {
     const u = new URL(req.url, 'http://127.0.0.1');
     const sid = u.searchParams.get('simId') || '';

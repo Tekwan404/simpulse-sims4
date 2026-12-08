@@ -268,10 +268,17 @@ class SimPulseHTTPServer(object):
                 if path == "/api/state":
                     game = parent.bridge.get_snapshot()
                     bk = parent._get_backend_snapshot()
+                    ww_installed = False
+                    try:
+                        from simpulse.ww_integration import is_wickedwhims_installed
+                        ww_installed = bool(is_wickedwhims_installed())
+                    except Exception:
+                        ww_installed = False
                     with parent.store.lock:
                         payload = {
                             "game": game,
                             "backend": bk["health"],
+                            "wickedWhimsInstalled": ww_installed,
                             "settings": parent.store.data["settings"],
                             "threads": parent.store.data["threads"],
                             "diary": parent.store.data["diary"],
@@ -296,6 +303,14 @@ class SimPulseHTTPServer(object):
 
                 if path == "/api/anchors":
                     self._send_json(parent.bridge.get_anchors())
+                    return
+
+                if path == "/api/sim/profile":
+                    from urllib.parse import parse_qs
+                    qs = parse_qs(parsed.query)
+                    sid = (qs.get("simId") or [""])[0].strip()
+                    p_res = parent._run_on_main(lambda s=sid: parent.bridge.get_sim_profile(s)) or {"ok": False, "profile": None}
+                    self._send_json(p_res)
                     return
 
                 if path == "/api/sim/relations":
@@ -425,6 +440,14 @@ class SimPulseHTTPServer(object):
                     urg = body.get("urgency") or "default"
                     res = parent._run_on_main(lambda: parent.bridge.show_native_notification(ev_id, title, msg, sim_id=sid, urgency=urg))
                     self._send_json(res or {"ok": True})
+                    return
+
+                if path == "/api/sim/profile":
+                    from urllib.parse import parse_qs
+                    qs = parse_qs(parsed.query)
+                    sid = (qs.get("simId") or [""])[0].strip()
+                    p_res = parent._run_on_main(lambda s=sid: parent.bridge.get_sim_profile(s)) or {"ok": False, "profile": None}
+                    self._send_json(p_res)
                     return
 
                 if path == "/api/sim/relations":
@@ -760,12 +783,16 @@ class SimPulseHTTPServer(object):
                             "scheduledVisits": active_visits_for_sim,
                             "conversationState": (live_ctx or {}).get("conversationState"),
                             "locationContext": (live_ctx or {}).get("locationContext"),
+                            "previousActionOutcome": (live_ctx or {}).get("previousActionOutcome"),
+                            "romanticEligibility": (live_ctx or {}).get("romanticEligibility"),
                             "scene": {
                                 "timeOfDay": game.get("clock", {}).get("timeOfDay", ""),
                                 "nearbySims": game.get("lot", {}).get("nearbySims", []),
                                 "scheduledVisits": active_visits_for_sim,
                                 "conversationState": (live_ctx or {}).get("conversationState"),
                                 "locationContext": (live_ctx or {}).get("locationContext"),
+                                "previousActionOutcome": (live_ctx or {}).get("previousActionOutcome"),
+                                "romanticEligibility": (live_ctx or {}).get("romanticEligibility"),
                             },
                             "history": hist,
                         }
@@ -1135,6 +1162,8 @@ class SimPulseHTTPServer(object):
                             "conversationState": (live_lot_ctx or {}).get("conversationState"),
                             "locationContext": (live_lot_ctx or {}).get("locationContext"),
                             "actionOutcome": pre_action_outcome,
+                            "previousActionOutcome": (live_lot_ctx or {}).get("previousActionOutcome"),
+                            "romanticEligibility": (live_lot_ctx or {}).get("romanticEligibility"),
                             "scene": {
                                 "timeOfDay": game.get("clock", {}).get("timeOfDay", ""),
                                 "nearbySims": game.get("lot", {}).get("nearbySims", []),
@@ -1142,6 +1171,8 @@ class SimPulseHTTPServer(object):
                                 "conversationState": (live_lot_ctx or {}).get("conversationState"),
                                 "locationContext": (live_lot_ctx or {}).get("locationContext"),
                                 "actionOutcome": pre_action_outcome,
+                                "previousActionOutcome": (live_lot_ctx or {}).get("previousActionOutcome"),
+                                "romanticEligibility": (live_lot_ctx or {}).get("romanticEligibility"),
                             },
                         }, timeout=26.0)
                         if ai_res and ai_res.get("ok"):

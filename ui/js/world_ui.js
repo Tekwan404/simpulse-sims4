@@ -209,7 +209,9 @@ window.SimPulseWorldUI = (function () {
   function renderProfileModal(app) {
     const pm = app.ui.profileModal;
     if (!pm) return '';
-    const sim = pm.sim || app.state.game.activeSim;
+    const baseSim = pm.sim || app.state.game.activeSim;
+    const liveProf = (pm.profileData && String(pm.profileData.id) === String(baseSim.id)) ? pm.profileData : null;
+    const sim = liveProf ? Object.assign({}, baseSim, liveProf) : baseSim;
     const activeSim = app.state.game.activeSim || {};
     const isActiveProfile = String(sim.id || '') === String(activeSim.id || '');
     const tab = pm.tab || 'thoughts';
@@ -418,7 +420,7 @@ window.SimPulseWorldUI = (function () {
                 const sw = Math.max(1.8, Math.min(4.8, 1.5 + Math.abs(fr) / 28));
                 const mx = (50 + p.x) / 2;
                 const my = (50 + p.y) / 2;
-                const statusLbl = (c.relBits && c.relBits[0]) || (isRom ? 'Романтика' : (hasFr && fr >= 60 ? 'Близкие' : (hasFr && fr < 0 ? 'Неприязнь' : 'Знакомые')));
+                const statusLbl = c.isSpouse ? '💍 Супруги' : (c.isFiance ? '💍 Помолвлены' : (c.kinshipRole || (c.relBits && c.relBits[0]) || (c.isInLove || isRom ? '💘 Влюблены' : (hasFr && fr >= 60 ? 'Близкие' : (hasFr && fr < 0 ? 'Неприязнь' : 'Знакомые')))));
                 return `
                   <line x1="50%" y1="50%" x2="${p.x}%" y2="${p.y}%" stroke="${stroke}" stroke-width="${sw.toFixed(1)}" stroke-linecap="round"/>
                   <text x="${mx}%" y="${my}%" fill="rgba(235,245,255,0.85)" font-size="9.5" text-anchor="middle" dy="-4">${esc(statusLbl)}</text>`;
@@ -551,12 +553,24 @@ window.SimPulseWorldUI = (function () {
       const bioVal = (app.state.bios && app.state.bios[sim.id]) || sim.bio || '';
       const voices = ['Алиса · Тёплый альт', 'Максим · Спокойный баритон', 'Ева · Живой тенор', 'Даниил · Мягкий тембр'];
       const selVoice = (app.state.settings && app.state.settings.selectedVoice) || voices[0];
+      const knownTr = (Array.isArray(sim.knownTraits) && sim.knownTraits.length) ? sim.knownTraits : (sim.traits || []);
+      const metaChips = [
+        sim.age ? `🎂 ${sim.age}` : '',
+        sim.householdName ? `🏠 Семья: ${sim.householdName}` : '',
+        sim.isSpouse ? '💍 Супруги' : (sim.spouseName ? `💍 В браке с ${sim.spouseName}` : (sim.isFiance ? '💍 Помолвлены' : '')),
+        sim.isInLove ? '💘 Влюблены' : '',
+        sim.kinshipRole ? `👨‍👩‍👧 ${sim.kinshipRole}` : (sim.sameHousehold ? '🏡 В одном доме' : ''),
+        sim.mood ? `✦ ${sim.mood}` : '',
+      ].filter(Boolean);
       bodyHtml = `
         <div class="card" style="display:flex;align-items:center;gap:12px;">
           <div class="avatar lg">${I.avatarSvg(sim.name, sim.accent, sim.id)}</div>
-          <div>
+          <div style="min-width:0;flex:1;">
             <div style="font-size:16px;font-weight:700;">${esc(sim.name)}</div>
-            <div style="font-size:11.5px;color:var(--text-dim);">Черты: ${esc((sim.traits || []).join(' · '))}</div>
+            <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:5px;">
+              ${metaChips.map(ch => `<span class="quick-chip">${esc(ch)}</span>`).join('')}
+            </div>
+            <div style="font-size:11px;color:var(--text-dim);margin-top:5px;">Известные черты: ${esc(knownTr.join(' · ') || 'Неизвестны')}</div>
           </div>
         </div>
         <div class="card">
@@ -731,6 +745,13 @@ window.SimPulseWorldUI = (function () {
           <div class="toggle-row">
             <div><div>Автономные события симов</div><div style="font-size:10.5px;color:var(--text-dim);">Симы сами пишут, звонят, говорят на участке и постят</div></div>
             <button class="switch ${s.autoReplies?'on':''}" data-act="toggle-setting" data-key="autoReplies"></button>
+          </div>
+          <div class="toggle-row">
+            <div>
+              <div>Интеграция WickedWhims (18+, опционально)</div>
+              <div style="font-size:10.5px;color:var(--text-dim);">${app.state.wickedWhimsInstalled ? '● WickedWhims обнаружен · короткие реплики без явных описаний' : '○ WickedWhims не установлен · обычные диалоги работают штатно'}</div>
+            </div>
+            <button class="switch ${s.wickedWhimsEnabled?'on':''}" data-act="toggle-setting" data-key="wickedWhimsEnabled"></button>
           </div>
           <div style="font-size:11px;color:var(--text-dim);margin:4px 0 6px;">Частота автономных событий:</div>
           <div style="display:flex;gap:5px;margin-bottom:8px;">

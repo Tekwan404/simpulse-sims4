@@ -298,6 +298,11 @@ class SimPulseRuntime(object):
         self.backend = BackendClient(self.store.data["settings"].get("backendUrl", "http://127.0.0.1:41938"))
         self.portraits = PortraitCache()
         self.autonomy = SimAutonomyEngine(self.store, self.bridge, self.backend, main_thread_async=self.run_on_main_thread_async)
+        try:
+            from simpulse.ww_integration import WickedWhimsSceneWatcher
+            self.ww_watcher = WickedWhimsSceneWatcher(self.bridge, self.store, self.backend)
+        except Exception:
+            self.ww_watcher = None
         self._main_queue = queue.Queue()
         self._alarm_handle = None
         self._server = None
@@ -361,6 +366,8 @@ class SimPulseRuntime(object):
                 self._last_snap_ts = now
                 self.bridge.refresh_snapshot()
             self.autonomy.maybe_tick()
+            if self.ww_watcher is not None:
+                self.ww_watcher.poll()
         except Exception:
             pass
 

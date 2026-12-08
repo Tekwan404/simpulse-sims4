@@ -145,6 +145,8 @@ function createServer(opts = {}) {
             conversationState: body.conversationState || (body.scene && body.scene.conversationState) || null,
             locationContext: body.locationContext || (body.scene && body.scene.locationContext) || null,
             actionOutcome: body.actionOutcome || (body.scene && body.scene.actionOutcome) || null,
+            previousActionOutcome: body.previousActionOutcome || (body.scene && body.scene.previousActionOutcome) || null,
+            romanticEligibility: body.romanticEligibility || (body.scene && body.scene.romanticEligibility) || null,
           },
         });
         const tDb0 = Date.now();
@@ -195,6 +197,8 @@ function createServer(opts = {}) {
               conversationState: body.conversationState || (body.scene && body.scene.conversationState) || null,
               locationContext: body.locationContext || (body.scene && body.scene.locationContext) || null,
               actionOutcome: body.actionOutcome || (body.scene && body.scene.actionOutcome) || null,
+              previousActionOutcome: body.previousActionOutcome || (body.scene && body.scene.previousActionOutcome) || null,
+              romanticEligibility: body.romanticEligibility || (body.scene && body.scene.romanticEligibility) || null,
             },
           });
           llmTotal += (r.latencyMs || 0);
@@ -257,6 +261,16 @@ function createServer(opts = {}) {
           lotName: body.lotName || '',
         });
         return sendJson(res, { ok: true, thoughts: result, usage: db.getUsageStats() });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/ai/scene_line') {
+        const body = await readJson(req);
+        const result = await ai.generateSceneLine({
+          speakerSim: body.speakerSim || {},
+          partnerSim: body.partnerSim || {},
+          lotName: body.lotName || '',
+        });
+        return sendJson(res, result);
       }
 
       if (req.method === 'POST' && pathname === '/api/ai/story') {

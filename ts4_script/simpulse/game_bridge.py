@@ -66,6 +66,7 @@ class GameBridge(object):
         self._visit_test_summon_hook = None
         self._visit_observers = {}
         self._visit_status_callback = None
+        self._last_action_outcomes = {}
         self._cached_snapshot = self._demo_snapshot()
 
     def _demo_snapshot(self):
@@ -218,17 +219,144 @@ class GameBridge(object):
             pass
         return out[:5] or ["Дружелюбный персонаж"]
 
-    def _get_age_ru(self, sim_info):
+    def _read_age_info(self, sim_info):
+        """Returns canonical TS4 age tuple dict (never defaults unknown/toddler/infant to adult!)."""
+        raw = ""
         try:
-            age = str(getattr(sim_info, "age", "")).upper()
-            if "CHILD" in age: return "Ребёнок"
-            if "TEEN" in age: return "Подросток"
-            if "YOUNGADULT" in age: return "Молодой"
-            if "ADULT" in age: return "Взрослый"
-            if "ELDER" in age: return "Пожилой"
+            age_obj = getattr(sim_info, "age", None)
+            raw = str(getattr(age_obj, "name", "") or age_obj or "").upper().strip()
+        except Exception:
+            raw = ""
+        if "BABY" in raw:
+            return {"ageKey": "BABY", "age": "Новорождённый", "isAdult": False, "isMinor": True}
+        if "INFANT" in raw:
+            return {"ageKey": "INFANT", "age": "Младенец", "isAdult": False, "isMinor": True}
+        if "TODDLER" in raw:
+            return {"ageKey": "TODDLER", "age": "Малыш", "isAdult": False, "isMinor": True}
+        if "CHILD" in raw:
+            return {"ageKey": "CHILD", "age": "Ребёнок", "isAdult": False, "isMinor": True}
+        if "TEEN" in raw:
+            return {"ageKey": "TEEN", "age": "Подросток", "isAdult": False, "isMinor": True}
+        if "YOUNGADULT" in raw or "YOUNG_ADULT" in raw:
+            return {"ageKey": "YOUNGADULT", "age": "Молодой", "isAdult": True, "isMinor": False}
+        if "ELDER" in raw:
+            return {"ageKey": "ELDER", "age": "Пожилой", "isAdult": True, "isMinor": False}
+        if "ADULT" in raw:
+            return {"ageKey": "ADULT", "age": "Взрослый", "isAdult": True, "isMinor": False}
+        return {"ageKey": "UNKNOWN", "age": "Неизвестно", "isAdult": False, "isMinor": False}
+
+    def _get_age_ru(self, sim_info):
+        return self._read_age_info(sim_info)["age"]
+
+    def _get_household_info(self, sim_info):
+        out = {"householdId": "", "householdName": "", "members": []}
+        if sim_info is None:
+            return out
+        try:
+            hh = getattr(sim_info, "household", None)
+            hh_id = getattr(sim_info, "household_id", None) or (getattr(hh, "id", None) if hh is not None else None)
+            if hh_id:
+                out["householdId"] = str(hh_id)
+            if hh is not None:
+                hname = getattr(hh, "name", "") or ""
+                if hname:
+                    out["householdName"] = str(hname).strip()
+                try:
+                    for m in hh:
+                        m_name = "{} {}".format(getattr(m, "first_name", ""), getattr(m, "last_name", "")).strip()
+                        if m_name:
+                            out["members"].append({"id": str(getattr(m, "sim_id", "")), "name": m_name})
+                except Exception:
+                    pass
         except Exception:
             pass
-        return "Взрослый"
+        return out
+
+    def _get_known_traits(self, viewer_info, target_info):
+        """Reads stock TS4 Sim Profile known traits via relationship_tracker.get_knowledge(target_id)."""
+        if target_info is None:
+            return []
+        try:
+            same_sim = (viewer_info is not None and getattr(viewer_info, "sim_id", None) == getattr(target_info, "sim_id", None))
+            same_hh = (
+                viewer_info is not None
+                and getattr(viewer_info, "household_id", 0)
+                and getattr(viewer_info, "household_id", 0) == getattr(target_info, "household_id", 0)
+            )
+            if same_sim or same_hh:
+                return self._get_traits(target_info)
+            if viewer_info is not None:
+                rt = getattr(viewer_info, "relationship_tracker", None)
+                if rt is not None and hasattr(rt, "get_knowledge"):
+                    kn = rt.get_knowledge(target_info.sim_id)
+                    if kn is not None:
+                        kt = getattr(kn, "known_traits", None) or ()
+                        out = []
+                        for t in kt:
+                            name = getattr(t, "__name__", "")
+                            clean = name.replace("trait_", "").replace("_", " ").strip()
+                            if clean and clean not in out:
+                                out.append(clean)
+                        return out[:6]
+        except Exception:
+            pass
+        return []
+
+    def _read_genealogy_kinship(self, sim_a, sim_b, raw_bit_names=()):
+        """Reads kinship (parent/child/sibling/etc.) and blood relation from TS4 genealogy & family bits."""
+        role = ""
+        blood = False
+        if sim_a is None or sim_b is None:
+            return role, blood
+        aid = getattr(sim_a, "sim_id", None)
+        bid = getattr(sim_b, "sim_id", None)
+        try:
+            gen_a = getattr(sim_a, "genealogy", None)
+            if gen_a is not None and bid is not None:
+                if hasattr(gen_a, "get_parent_sim_ids_gen") and bid in list(gen_a.get_parent_sim_ids_gen()):
+                    return "Родитель", True
+                if hasattr(gen_a, "get_children_sim_ids_gen") and bid in list(gen_a.get_children_sim_ids_gen()):
+                    return "Ребёнок", True
+                if hasattr(gen_a, "get_siblings_sim_ids_gen") and bid in list(gen_a.get_siblings_sim_ids_gen()):
+                    return "Брат/Сестра", True
+                if hasattr(gen_a, "get_grandparents_sim_ids_gen") and bid in list(gen_a.get_grandparents_sim_ids_gen()):
+                    return "Бабушка/Дедушка", True
+                if hasattr(gen_a, "get_grandchildren_sim_ids_gen") and bid in list(gen_a.get_grandchildren_sim_ids_gen()):
+                    return "Внук/Внучка", True
+                if hasattr(gen_a, "get_family_relation_bit"):
+                    fbit = gen_a.get_family_relation_bit(bid)
+                    if fbit is not None:
+                        raw_bit_names = list(raw_bit_names) + [getattr(fbit, "__name__", str(fbit)).lower()]
+        except Exception:
+            pass
+        try:
+            gen_b = getattr(sim_b, "genealogy", None)
+            if gen_b is not None and aid is not None:
+                if hasattr(gen_b, "get_parent_sim_ids_gen") and aid in list(gen_b.get_parent_sim_ids_gen()):
+                    return "Ребёнок", True
+                if hasattr(gen_b, "get_children_sim_ids_gen") and aid in list(gen_b.get_children_sim_ids_gen()):
+                    return "Родитель", True
+        except Exception:
+            pass
+
+        bit_kinship = [
+            ("family_son_daughter", "Ребёнок", True),
+            ("family_parent", "Родитель", True),
+            ("family_brother_sister", "Брат/Сестра", True),
+            ("family_sibling", "Брат/Сестра", True),
+            ("family_grandparent", "Бабушка/Дедушка", True),
+            ("family_grandchild", "Внук/Внучка", True),
+            ("family_aunt_uncle", "Дядя/Тётя", True),
+            ("family_niece_nephew", "Племянник/Племянница", True),
+            ("family_cousin", "Кузен/Кузина", True),
+            ("family_stepsibling", "Сводный брат/сестра", False),
+        ]
+        for bn in (raw_bit_names or ()):
+            bl = str(bn or "").lower()
+            for key, lbl, is_blood in bit_kinship:
+                if key in bl:
+                    return lbl, is_blood
+        return role, blood
 
     def _get_career_name(self, sim_info):
         try:
@@ -256,31 +384,81 @@ class GameBridge(object):
             pass
         return ""
 
-    def _get_rel_bits(self, rel):
+    def _collect_raw_rel_bit_names(self, rel, sim_a=None, sim_b=None):
+        """Reads all TS4 relationship bit names safely (tracker.get_all_bits(other_id) + rel.get_bits(sim_id))."""
+        raw_names = []
+        seen = set()
+        def _add_bits(bits):
+            for bit in (bits or ()):
+                bname = getattr(bit, "__name__", str(bit)).lower()
+                if bname and bname not in seen:
+                    seen.add(bname)
+                    raw_names.append(bname)
+        if sim_a is not None and sim_b is not None:
+            for owner, other in ((sim_a, sim_b), (sim_b, sim_a)):
+                try:
+                    rt = getattr(owner, "relationship_tracker", None)
+                    if rt is not None and hasattr(rt, "get_all_bits"):
+                        _add_bits(rt.get_all_bits(other.sim_id))
+                except Exception:
+                    pass
+        if rel is not None:
+            for arg in ((sim_a.sim_id,) if sim_a is not None else ()):
+                try:
+                    if hasattr(rel, "get_bits"):
+                        _add_bits(rel.get_bits(arg))
+                except TypeError:
+                    pass
+                except Exception:
+                    pass
+            try:
+                if hasattr(rel, "get_bits"):
+                    _add_bits(rel.get_bits())
+            except Exception:
+                pass
+        return raw_names
+
+    def _get_rel_bits(self, rel, sim_a=None, sim_b=None, raw_names=None):
         out = []
         try:
-            if rel is None:
-                return out
+            names = raw_names if raw_names is not None else self._collect_raw_rel_bit_names(rel, sim_a, sim_b)
             bit_map = [
+                ("married", "Супруги"),
                 ("spouse", "Супруги"),
+                ("husband_wife", "Супруги"),
                 ("engaged", "Помолвлены"),
+                ("fiance", "Помолвлены"),
+                ("soulmate", "Родственные души"),
+                ("lovebirds", "Влюблены"),
+                ("lovers", "Влюблены"),
+                ("in_love", "Влюблены"),
+                ("sweethearts", "Влюблены"),
+                ("enamored", "Влюблены"),
                 ("significant_other", "Пара"),
+                ("girlfriend", "Пара"),
+                ("boyfriend", "Пара"),
+                ("crush", "Симпатия"),
                 ("bff", "Лучшие друзья"),
                 ("good_friends", "Хорошие друзья"),
                 ("friends", "Друзья"),
                 ("despised", "Враги"),
+                ("enemy", "Враги"),
                 ("disliked", "Неприязнь"),
+                ("family_parent", "Родитель"),
+                ("family_son_daughter", "Ребёнок"),
+                ("family_brother_sister", "Брат/Сестра"),
+                ("family_sibling", "Брат/Сестра"),
                 ("family", "Родственники"),
                 ("coworker", "Коллеги"),
+                ("roommate", "Соседи по дому"),
             ]
-            for bit in rel.get_bits():
-                bname = getattr(bit, "__name__", str(bit)).lower()
+            for bname in names:
                 for key, label in bit_map:
                     if key in bname and label not in out:
                         out.append(label)
         except Exception:
             pass
-        return out[:4]
+        return out[:6]
 
     def _time_of_day_ru(self, hour):
         if 6 <= hour < 12: return "Утро"
@@ -644,17 +822,41 @@ class GameBridge(object):
                     seen.add(sid)
                     candidates.append((sim_inst.sim_info, sim_inst, True))
 
-            # 2) Known Sims from relationship tracker (only real acquaintances!)
+            # 2) Household members (always backfill spouses, children, family in same house!)
+            try:
+                hh = getattr(active_info, "household", None)
+                if hh is not None:
+                    for hh_sim in hh:
+                        hsid = str(getattr(hh_sim, "sim_id", ""))
+                        if hsid and hsid not in seen:
+                            seen.add(hsid)
+                            candidates.append((hh_sim, on_lot_map.get(hsid), hsid in on_lot_map))
+            except Exception:
+                pass
+
+            # 3) Known Sims from relationship tracker (target_sim_gen + legacy iteration for old saves!)
             try:
                 rel_tracker = active_info.relationship_tracker
                 sim_info_mgr = services.sim_info_manager()
-                for rel in rel_tracker:
-                    other_id = rel.get_other_sim_id(active_info.sim_id)
+                target_ids = []
+                if hasattr(rel_tracker, "target_sim_gen"):
+                    try:
+                        target_ids.extend(list(rel_tracker.target_sim_gen()))
+                    except Exception:
+                        pass
+                try:
+                    for rel in rel_tracker:
+                        oid = rel.get_other_sim_id(active_info.sim_id)
+                        if oid not in target_ids:
+                            target_ids.append(oid)
+                except Exception:
+                    pass
+                for other_id in target_ids:
                     osid = str(other_id)
                     if osid in seen:
                         continue
                     other_info = sim_info_mgr.get(other_id)
-                    if other_info is not None and not getattr(other_info, "is_baby", False):
+                    if other_info is not None:
                         rel_data = self._read_sim_relationship(active_info, other_info)
                         if rel_data["isAcquaintance"]:
                             seen.add(osid)
@@ -662,10 +864,12 @@ class GameBridge(object):
             except Exception:
                 pass
 
-            for idx, (si, inst, on_lot) in enumerate(candidates[:36]):
+            for idx, (si, inst, on_lot) in enumerate(candidates[:40]):
                 sid = str(si.sim_id)
                 full_name = "{} {}".format(si.first_name, si.last_name).strip() or "Сим"
                 mood_ru, _ = self._translate_mood(si)
+                age_info = self._read_age_info(si)
+                hh_info = self._get_household_info(si)
                 rel_data = self._read_sim_relationship(active_info, si)
                 is_acq = bool(rel_data["isAcquaintance"])
                 has_rel = bool(rel_data["hasRelationship"])
@@ -695,12 +899,26 @@ class GameBridge(object):
                         in_chat_group = False
 
                 c_gender = "female" if getattr(si, "is_female", False) else "male"
+                known_tr = rel_data.get("knownTraits") or []
                 contacts.append({
                     "id": sid,
                     "name": full_name,
                     "firstName": si.first_name or full_name.split(" ")[0],
                     "gender": c_gender,
-                    "age": self._get_age_ru(si),
+                    "age": age_info["age"],
+                    "ageKey": age_info["ageKey"],
+                    "isAdult": age_info["isAdult"],
+                    "isMinor": age_info["isMinor"],
+                    "householdId": hh_info["householdId"],
+                    "householdName": hh_info["householdName"],
+                    "sameHousehold": bool(rel_data.get("sameHousehold")),
+                    "spouseSimId": str(getattr(si, "spouse_sim_id", "") or ""),
+                    "isSpouse": bool(rel_data.get("isSpouse")),
+                    "isFiance": bool(rel_data.get("isFiance")),
+                    "isInLove": bool(rel_data.get("isInLove")),
+                    "marriageStatus": rel_data.get("marriageStatus", "none"),
+                    "kinshipRole": rel_data.get("kinshipRole", ""),
+                    "isBloodRelated": bool(rel_data.get("isBloodRelated")),
                     "career": self._get_career_name(si),
                     "activity": self._get_activity(inst),
                     "mood": mood_ru,
@@ -713,7 +931,9 @@ class GameBridge(object):
                     "friendship": friendship,
                     "romance": romance,
                     "relBits": rel_bits,
-                    "traits": self._get_traits(si),
+                    "sentiments": rel_data.get("sentiments", []),
+                    "knownTraits": known_tr,
+                    "traits": known_tr if known_tr else self._get_traits(si),
                     "bio": custom_bios.get(sid, ru_grammar.sim_bio_default(c_gender)),
                     "accent": self._sim_accent(sid),
                     "screenX": sx,
@@ -779,7 +999,13 @@ class GameBridge(object):
                     "name": a_name or "Активный сим",
                     "firstName": active_info.first_name or "Сим",
                     "gender": "female" if getattr(active_info, "is_female", False) else "male",
-                    "age": self._get_age_ru(active_info),
+                    "age": self._read_age_info(active_info)["age"],
+                    "ageKey": self._read_age_info(active_info)["ageKey"],
+                    "isAdult": self._read_age_info(active_info)["isAdult"],
+                    "isMinor": self._read_age_info(active_info)["isMinor"],
+                    "householdId": self._get_household_info(active_info)["householdId"],
+                    "householdName": self._get_household_info(active_info)["householdName"],
+                    "spouseSimId": str(getattr(active_info, "spouse_sim_id", "") or ""),
                     "career": self._get_career_name(active_info),
                     "activity": self._get_activity(active_sim),
                     "mood": a_mood,
@@ -787,6 +1013,7 @@ class GameBridge(object):
                     "needs": self._get_needs(active_info),
                     "funds": funds,
                     "traits": self._get_traits(active_info),
+                    "knownTraits": self._get_traits(active_info),
                     "bio": custom_bios.get(a_id, "Активный персонаж вашей семьи в The Sims 4."),
                     "accent": self._sim_accent(a_id),
                     "screenX": a_sx,
@@ -1235,17 +1462,167 @@ class GameBridge(object):
             return "joke"
         return None
 
-    def get_live_dialogue_context(self, sim_id):
-        """Fetches fresh TS4 mood, relationships, sentiments, conversation tone, and room/activity before a reply."""
+    def evaluate_romantic_eligibility(self, actor_info, target_info, rel_data=None, require_adults_only=False):
+        """Strictly verifies age of ALL participants, blood kinship, and relation knowledge before any romantic/intimate action."""
+        if actor_info is None or target_info is None:
+            return {"romanticAllowed": False, "intimateAllowed": False, "reasonCode": "sim_missing", "reasonText": "данные одного из симов недоступны"}
+
+        if isinstance(actor_info, dict):
+            a_key = str(actor_info.get("ageKey") or "UNKNOWN").upper()
+        else:
+            a_key = self._read_age_info(actor_info)["ageKey"]
+        if isinstance(target_info, dict):
+            t_key = str(target_info.get("ageKey") or "UNKNOWN").upper()
+        else:
+            t_key = self._read_age_info(target_info)["ageKey"]
+
+        adult_keys = ("YOUNGADULT", "YOUNG_ADULT", "ADULT", "ELDER")
+        child_keys = ("BABY", "INFANT", "TODDLER", "CHILD")
+
+        if a_key == "UNKNOWN" or t_key == "UNKNOWN":
+            return {"romanticAllowed": False, "intimateAllowed": False, "reasonCode": "age_unknown", "reasonText": "возраст одного из симов неизвестен — романтическое/интимное действие недоступно"}
+        if a_key in child_keys or t_key in child_keys:
+            return {"romanticAllowed": False, "intimateAllowed": False, "reasonCode": "minor_not_allowed", "reasonText": "романтические действия недоступны для детей и малышей"}
+
+        a_adult = a_key in adult_keys
+        t_adult = t_key in adult_keys
+        if a_adult != t_adult:
+            return {"romanticAllowed": False, "intimateAllowed": False, "reasonCode": "age_mismatch", "reasonText": "романтические действия между взрослым и подростком недоступны"}
+
+        if rel_data is None and not isinstance(actor_info, dict) and not isinstance(target_info, dict):
+            rel_data = self._read_sim_relationship(actor_info, target_info)
+        if not isinstance(rel_data, dict) or not rel_data.get("relationVerified", False):
+            return {"romanticAllowed": False, "intimateAllowed": False, "reasonCode": "relation_unknown", "reasonText": "тип связи между симами не подтверждён — интимное действие недоступно"}
+        if rel_data.get("isBloodRelated"):
+            return {"romanticAllowed": False, "intimateAllowed": False, "reasonCode": "blood_related", "reasonText": "романтические и интимные действия между родственниками недоступны"}
+
+        both_adults = bool(a_adult and t_adult)
+        if require_adults_only and not both_adults:
+            return {"romanticAllowed": False, "intimateAllowed": False, "reasonCode": "adults_only", "reasonText": "интимные действия доступны только между взрослыми симами"}
+
+        return {"romanticAllowed": True, "intimateAllowed": both_adults, "reasonCode": "ok", "reasonText": ""}
+
+    def record_action_outcome(self, active_id, target_id, outcome):
+        if not active_id or not target_id or not isinstance(outcome, dict):
+            return
+        with self._lock:
+            self._last_action_outcomes[(str(active_id), str(target_id))] = {
+                "action": outcome.get("action") or "",
+                "confirmed": bool(outcome.get("confirmed")),
+                "refused": bool(outcome.get("refused")),
+                "cancelled": bool(outcome.get("cancelled")),
+                "unavailable": bool(not outcome.get("confirmed") and not outcome.get("refused")),
+                "reasonCode": outcome.get("reasonCode") or "",
+                "reasonText": outcome.get("reasonText") or "",
+                "ts": time.time(),
+            }
+
+    def get_previous_action_outcome(self, active_id, target_id, max_age_sec=300.0):
+        with self._lock:
+            rec = self._last_action_outcomes.get((str(active_id or ""), str(target_id or "")))
+            if not rec:
+                return None
+            if (time.time() - float(rec.get("ts") or 0)) > max_age_sec:
+                return None
+            return dict(rec)
+
+    def get_sim_profile(self, sim_id):
+        """Returns full stock TS4 Sim profile card data by sim_id (age, household, spouse, kinship, known traits, mood)."""
         sid = str(sim_id or "").strip()
         if not IN_TS4:
             snap = self.get_snapshot()
-            contact = self._find_contact_dict(sid) or {}
+            active = snap.get("activeSim") or {}
+            if not sid or sid == str(active.get("id", "")):
+                return {"ok": True, "profile": dict(active)}
+            c = self._find_contact_dict(sid)
+            if c:
+                return {"ok": True, "profile": dict(c)}
+            return {"ok": False, "profile": None}
+        try:
+            sim_mgr = services.sim_info_manager()
+            client = services.client_manager().get_first_client()
+            active_info = client.active_sim_info if client is not None else None
+            if sim_mgr is None or not sid.isdigit():
+                return {"ok": False, "profile": None}
+            si = sim_mgr.get(int(sid))
+            if si is None:
+                return {"ok": False, "profile": None}
+            inst = si.get_sim_instance() if hasattr(si, "get_sim_instance") else self._find_sim_instance(sid)
+            age_info = self._read_age_info(si)
+            hh_info = self._get_household_info(si)
+            mood_ru, _ = self._translate_mood(si)
+            full_name = "{} {}".format(si.first_name, si.last_name).strip() or "Сим"
+            spouse_id = getattr(si, "spouse_sim_id", None)
+            spouse_name = ""
+            if spouse_id:
+                sp_info = sim_mgr.get(spouse_id)
+                if sp_info is not None:
+                    spouse_name = "{} {}".format(sp_info.first_name, sp_info.last_name).strip()
+            rel_with_active = self._read_sim_relationship(active_info, si) if (active_info is not None and active_info.sim_id != si.sim_id) else None
+            known_tr = self._get_known_traits(active_info, si) if active_info is not None else self._get_traits(si)
+            custom_bios = self.store.data.get("bios", {})
+            c_gender = "female" if getattr(si, "is_female", False) else "male"
+            profile = {
+                "id": str(si.sim_id),
+                "name": full_name,
+                "firstName": si.first_name or full_name.split(" ")[0],
+                "gender": c_gender,
+                "age": age_info["age"],
+                "ageKey": age_info["ageKey"],
+                "isAdult": age_info["isAdult"],
+                "isMinor": age_info["isMinor"],
+                "householdId": hh_info["householdId"],
+                "householdName": hh_info["householdName"],
+                "householdMembers": hh_info["members"],
+                "spouseSimId": str(spouse_id or ""),
+                "spouseName": spouse_name,
+                "career": self._get_career_name(si),
+                "activity": self._get_activity(inst),
+                "mood": mood_ru,
+                "onLot": self._is_sim_on_active_lot(si),
+                "knownTraits": known_tr,
+                "traits": known_tr if known_tr else self._get_traits(si),
+                "bio": custom_bios.get(str(si.sim_id), ru_grammar.sim_bio_default(c_gender)),
+                "accent": self._sim_accent(str(si.sim_id)),
+            }
+            if rel_with_active:
+                profile.update({
+                    "sameHousehold": rel_with_active["sameHousehold"],
+                    "isAcquaintance": rel_with_active["isAcquaintance"],
+                    "hasRelationship": rel_with_active["hasRelationship"],
+                    "friendship": rel_with_active["friendship"],
+                    "romance": rel_with_active["romance"],
+                    "relBits": rel_with_active["relBits"],
+                    "sentiments": rel_with_active["sentiments"],
+                    "isSpouse": rel_with_active["isSpouse"],
+                    "isFiance": rel_with_active["isFiance"],
+                    "isInLove": rel_with_active["isInLove"],
+                    "marriageStatus": rel_with_active["marriageStatus"],
+                    "kinshipRole": rel_with_active["kinshipRole"],
+                    "isBloodRelated": rel_with_active["isBloodRelated"],
+                })
+            return {"ok": True, "profile": profile}
+        except Exception as exc:
+            self.log_diagnostic("profile", "get_sim_profile", "exception", str(exc), "Ошибка чтения профиля сима", {"simId": sid})
+            return {"ok": False, "profile": None}
+
+    def get_live_dialogue_context(self, sim_id):
+        """Fetches fresh TS4 mood, age, household, marriage, kinship, relationships, sentiments, conversation tone, room, and previous action outcome."""
+        sid = str(sim_id or "").strip()
+        if not IN_TS4:
+            snap = self.get_snapshot()
+            active = dict(snap.get("activeSim") or {})
+            contact = dict(self._find_contact_dict(sid) or {})
             fr = contact.get("friendship")
             is_hurt = bool(isinstance(fr, (int, float)) and fr <= -15)
+            rel_stub = {
+                "relationVerified": True,
+                "isBloodRelated": bool(contact.get("isBloodRelated")),
+            }
+            elig = self.evaluate_romantic_eligibility(active, contact, rel_stub)
             return {
-                "targetSim": dict(contact),
-                "activeSim": dict(snap.get("activeSim") or {}),
+                "targetSim": contact,
+                "activeSim": active,
                 "conversationState": {
                     "tone": "hurtful" if is_hurt else "neutral",
                     "label": "Обидный разговор" if is_hurt else "Обычный разговор",
@@ -1260,6 +1637,8 @@ class GameBridge(object):
                     "activeIsCooking": False,
                     "targetIsCooking": False,
                 },
+                "romanticEligibility": elig,
+                "previousActionOutcome": self.get_previous_action_outcome(active.get("id"), sid),
             }
         try:
             client = services.client_manager().get_first_client()
@@ -1271,11 +1650,19 @@ class GameBridge(object):
             target_inst = target_info.get_sim_instance() if (target_info is not None and hasattr(target_info, "get_sim_instance")) else self._find_sim_instance(sid)
 
             a_mood, _ = self._translate_mood(active_info)
+            a_age = self._read_age_info(active_info)
+            a_hh = self._get_household_info(active_info)
             active_patch = {
                 "id": str(active_info.sim_id),
                 "name": "{} {}".format(active_info.first_name, active_info.last_name).strip(),
                 "firstName": active_info.first_name or "Сим",
                 "gender": "female" if getattr(active_info, "is_female", False) else "male",
+                "age": a_age["age"],
+                "ageKey": a_age["ageKey"],
+                "isAdult": a_age["isAdult"],
+                "isMinor": a_age["isMinor"],
+                "householdId": a_hh["householdId"],
+                "householdName": a_hh["householdName"],
                 "mood": a_mood,
                 "activity": self._get_activity(active_sim),
             }
@@ -1283,19 +1670,27 @@ class GameBridge(object):
             rel_data = {}
             if target_info is not None:
                 t_mood, _ = self._translate_mood(target_info)
+                t_age = self._read_age_info(target_info)
+                t_hh = self._get_household_info(target_info)
                 rel_data = self._read_sim_relationship(active_info, target_info)
-                rel_obj = None
-                try:
-                    rel_obj = active_info.relationship_tracker.get_relationship(target_info.sim_id)
-                except Exception:
-                    rel_obj = None
-                sentiments = self._read_sim_sentiments(rel_obj, target_info.sim_id)
-                rel_data["sentiments"] = sentiments
                 target_patch = {
                     "id": str(target_info.sim_id),
                     "name": "{} {}".format(target_info.first_name, target_info.last_name).strip(),
                     "firstName": target_info.first_name or "Сим",
                     "gender": "female" if getattr(target_info, "is_female", False) else "male",
+                    "age": t_age["age"],
+                    "ageKey": t_age["ageKey"],
+                    "isAdult": t_age["isAdult"],
+                    "isMinor": t_age["isMinor"],
+                    "householdId": t_hh["householdId"],
+                    "householdName": t_hh["householdName"],
+                    "sameHousehold": rel_data["sameHousehold"],
+                    "isSpouse": rel_data["isSpouse"],
+                    "isFiance": rel_data["isFiance"],
+                    "isInLove": rel_data["isInLove"],
+                    "marriageStatus": rel_data["marriageStatus"],
+                    "kinshipRole": rel_data["kinshipRole"],
+                    "isBloodRelated": rel_data["isBloodRelated"],
                     "mood": t_mood,
                     "activity": self._get_activity(target_inst),
                     "onLot": self._is_sim_on_active_lot(target_info),
@@ -1304,23 +1699,28 @@ class GameBridge(object):
                     "friendship": rel_data["friendship"],
                     "romance": rel_data["romance"],
                     "relBits": rel_data["relBits"],
-                    "sentiments": sentiments,
-                    "traits": self._get_traits(target_info),
+                    "sentiments": rel_data["sentiments"],
+                    "knownTraits": rel_data["knownTraits"],
+                    "traits": rel_data["knownTraits"] or self._get_traits(target_info),
                 }
             conv_state = self._read_conversation_state(active_sim, target_inst, active_info, target_info, rel_data)
             loc_ctx = self._detect_room_and_objects(active_sim, target_inst)
+            elig = self.evaluate_romantic_eligibility(active_info, target_info, rel_data)
+            prev_act = self.get_previous_action_outcome(str(active_info.sim_id), sid)
             return {
                 "targetSim": target_patch,
                 "activeSim": active_patch,
                 "conversationState": conv_state,
                 "locationContext": loc_ctx,
+                "romanticEligibility": elig,
+                "previousActionOutcome": prev_act,
             }
         except Exception as exc:
             self.log_diagnostic("context", "get_live_dialogue_context", "exception", str(exc), "Ошибка чтения контекста сима", {"simId": sid})
             return {}
 
     def get_sim_relationships(self, sim_id):
-        """Reads REAL TS4 relationships specifically for the opened profile's sim_id (never another Sim's contacts!)."""
+        """Reads REAL TS4 relationships specifically for the opened profile's sim_id (spouses, family, romance, acquaintances)."""
         sid = str(sim_id or "").strip()
         if not IN_TS4:
             snap = self.get_snapshot()
@@ -1332,7 +1732,6 @@ class GameBridge(object):
             subj = next((c for c in contacts if str(c.get("id", "")) == sid), None)
             if subj is None:
                 return {"ok": True, "subject": {"id": sid, "name": "Персонаж"}, "links": []}
-            # In demo mode, return realistic links for that specific Sim (e.g. connection back to activeSim)
             demo_links = []
             if subj.get("isAcquaintance") or subj.get("hasRelationship"):
                 demo_links.append({
@@ -1348,6 +1747,10 @@ class GameBridge(object):
                     "romance": subj.get("romance"),
                     "relBits": list(subj.get("relBits") or []),
                     "sentiments": list(subj.get("sentiments") or []),
+                    "isSpouse": bool(subj.get("isSpouse")),
+                    "isInLove": bool(subj.get("isInLove")),
+                    "kinshipRole": subj.get("kinshipRole", ""),
+                    "sameHousehold": bool(subj.get("sameHousehold")),
                 })
             return {"ok": True, "subject": subj, "links": demo_links}
 
@@ -1361,27 +1764,60 @@ class GameBridge(object):
 
             subj_name = "{} {}".format(subject_info.first_name, subject_info.last_name).strip() or "Сим"
             subj_mood, _ = self._translate_mood(subject_info)
+            subj_age = self._read_age_info(subject_info)
+            subj_hh = self._get_household_info(subject_info)
             subject_dict = {
                 "id": str(subject_info.sim_id),
                 "name": subj_name,
                 "firstName": subject_info.first_name or subj_name.split(" ")[0],
                 "gender": "female" if getattr(subject_info, "is_female", False) else "male",
+                "age": subj_age["age"],
+                "ageKey": subj_age["ageKey"],
+                "householdName": subj_hh["householdName"],
                 "mood": subj_mood,
                 "accent": self._sim_accent(str(subject_info.sim_id)),
             }
 
             links = []
             seen = {str(subject_info.sim_id)}
-            rel_tracker = getattr(subject_info, "relationship_tracker", None)
-            rels_iter = list(rel_tracker) if rel_tracker is not None else []
-            for rel in rels_iter:
+            candidate_ids = []
+            # 1) Household members & spouse first
+            sp_id = getattr(subject_info, "spouse_sim_id", None)
+            if sp_id:
+                candidate_ids.append(sp_id)
+            hh = getattr(subject_info, "household", None)
+            if hh is not None:
                 try:
-                    other_id = rel.get_other_sim_id(subject_info.sim_id)
+                    for m in hh:
+                        if m.sim_id not in candidate_ids:
+                            candidate_ids.append(m.sim_id)
+                except Exception:
+                    pass
+            # 2) Relationship tracker targets (target_sim_gen + legacy iteration)
+            rel_tracker = getattr(subject_info, "relationship_tracker", None)
+            if rel_tracker is not None:
+                if hasattr(rel_tracker, "target_sim_gen"):
+                    try:
+                        for tid in rel_tracker.target_sim_gen():
+                            if tid not in candidate_ids:
+                                candidate_ids.append(tid)
+                    except Exception:
+                        pass
+                try:
+                    for rel in rel_tracker:
+                        oid = rel.get_other_sim_id(subject_info.sim_id)
+                        if oid not in candidate_ids:
+                            candidate_ids.append(oid)
+                except Exception:
+                    pass
+
+            for other_id in candidate_ids:
+                try:
                     osid = str(other_id)
                     if osid in seen:
                         continue
                     other_info = sim_mgr.get(other_id)
-                    if other_info is None or getattr(other_info, "is_baby", False):
+                    if other_info is None:
                         continue
                     rel_data = self._read_sim_relationship(subject_info, other_info)
                     if not rel_data["isAcquaintance"]:
@@ -1389,12 +1825,14 @@ class GameBridge(object):
                     seen.add(osid)
                     oname = "{} {}".format(other_info.first_name, other_info.last_name).strip() or "Сим"
                     omood, _ = self._translate_mood(other_info)
-                    sentiments = self._read_sim_sentiments(rel, other_id)
+                    oage = self._read_age_info(other_info)
                     links.append({
                         "id": osid,
                         "name": oname,
                         "firstName": other_info.first_name or oname.split(" ")[0],
                         "gender": "female" if getattr(other_info, "is_female", False) else "male",
+                        "age": oage["age"],
+                        "ageKey": oage["ageKey"],
                         "mood": omood,
                         "accent": self._sim_accent(osid),
                         "isAcquaintance": True,
@@ -1402,12 +1840,19 @@ class GameBridge(object):
                         "friendship": rel_data["friendship"],
                         "romance": rel_data["romance"],
                         "relBits": rel_data["relBits"],
-                        "sentiments": sentiments,
+                        "sentiments": rel_data["sentiments"],
+                        "isSpouse": rel_data["isSpouse"],
+                        "isFiance": rel_data["isFiance"],
+                        "isInLove": rel_data["isInLove"],
+                        "marriageStatus": rel_data["marriageStatus"],
+                        "kinshipRole": rel_data["kinshipRole"],
+                        "isBloodRelated": rel_data["isBloodRelated"],
+                        "sameHousehold": rel_data["sameHousehold"],
                     })
                 except Exception:
                     continue
 
-            links.sort(key=lambda c: abs(c.get("friendship") or 0) + abs(c.get("romance") or 0), reverse=True)
+            links.sort(key=lambda c: (0 if c.get("isSpouse") else (1 if c.get("isFiance") else (2 if c.get("sameHousehold") else 3)), -(abs(c.get("friendship") or 0) + abs(c.get("romance") or 0))))
             return {"ok": True, "subject": subject_dict, "links": links[:24]}
         except Exception as exc:
             self.log_diagnostic("relations", "get_sim_relationships", "exception", str(exc), "Ошибка чтения связей сима", {"simId": sid})
@@ -1456,22 +1901,46 @@ class GameBridge(object):
         return None
 
     def _read_sim_relationship(self, active_info, target_info):
-        """Reads true TS4 acquaintance status and numeric relationship tracks (never fakes 25 for strangers)."""
+        """Reads stock TS4 relationship data: friendship, romance (RelationshipTrack), marriage, kinship, bits, sentiments, household, known traits."""
         result = {
             "isAcquaintance": False,
             "hasRelationship": False,
+            "relationVerified": False,
             "friendship": None,
             "romance": None,
             "relBits": [],
+            "sentiments": [],
+            "isSpouse": False,
+            "isFiance": False,
+            "isInLove": False,
+            "marriageStatus": "none",
+            "kinshipRole": "",
+            "isBloodRelated": False,
+            "sameHousehold": False,
+            "knownTraits": [],
         }
         if active_info is None or target_info is None:
             return result
+
+        result["relationVerified"] = True
         try:
             a_hh = getattr(active_info, "household_id", 0) or 0
             t_hh = getattr(target_info, "household_id", 0) or 0
             same_household = bool(a_hh and t_hh and a_hh == t_hh)
         except Exception:
             same_household = False
+        result["sameHousehold"] = same_household
+
+        # Direct SimInfo spouse / fiance checks (exact stock TS4 Sim Profile source!)
+        is_spouse = False
+        is_fiance = False
+        try:
+            if getattr(active_info, "spouse_sim_id", None) == target_info.sim_id or getattr(target_info, "spouse_sim_id", None) == active_info.sim_id:
+                is_spouse = True
+            if getattr(active_info, "fiance_sim_id", None) == target_info.sim_id or getattr(target_info, "fiance_sim_id", None) == active_info.sim_id:
+                is_fiance = True
+        except Exception:
+            pass
 
         rel = None
         try:
@@ -1489,10 +1958,66 @@ class GameBridge(object):
             except Exception:
                 rel = None
 
-        has_met = False
-        if same_household:
-            has_met = True
-        if rel is not None and not has_met:
+        raw_bit_names = self._collect_raw_rel_bit_names(rel, active_info, target_info)
+        kinship_role, is_blood_related = self._read_genealogy_kinship(active_info, target_info, raw_bit_names)
+        result["kinshipRole"] = kinship_role
+        result["isBloodRelated"] = is_blood_related
+
+        if any(("married" in b or "spouse" in b or "husband_wife" in b) for b in raw_bit_names):
+            is_spouse = True
+        if not is_spouse and any(("engaged" in b or "fiance" in b) for b in raw_bit_names):
+            is_fiance = True
+        is_partner = any(("significant_other" in b or "girlfriend" in b or "boyfriend" in b) for b in raw_bit_names)
+
+        # Read official TS4 RelationshipTrack scores (FRIENDSHIP_TRACK & ROMANCE_TRACK) first!
+        friendship = None
+        romance = None
+        try:
+            from relationships.relationship_track import RelationshipTrack
+            fr_track = getattr(RelationshipTrack, "FRIENDSHIP_TRACK", None)
+            rom_track = getattr(RelationshipTrack, "ROMANCE_TRACK", None)
+            for owner, other in ((active_info, target_info), (target_info, active_info)):
+                rt = getattr(owner, "relationship_tracker", None)
+                if rt is None or not hasattr(rt, "get_relationship_score"):
+                    continue
+                if friendship is None and fr_track is not None:
+                    try:
+                        val = rt.get_relationship_score(other.sim_id, track=fr_track)
+                        if val is not None:
+                            friendship = max(-100, min(100, int(round(float(val)))))
+                    except Exception:
+                        pass
+                if romance is None and rom_track is not None:
+                    try:
+                        val = rt.get_relationship_score(other.sim_id, track=rom_track)
+                        if val is not None:
+                            romance = max(-100, min(100, int(round(float(val)))))
+                    except Exception:
+                        pass
+                if friendship is not None and romance is not None:
+                    break
+        except Exception:
+            pass
+
+        # Fallback to track trackers on rel (bidirectional_track_tracker / relationship_track_tracker)
+        if rel is not None and (friendship is None or romance is None):
+            for tr_attr in ("bidirectional_track_tracker", "relationship_track_tracker"):
+                tracker = getattr(rel, tr_attr, None)
+                if tracker is None:
+                    continue
+                try:
+                    for tr in tracker:
+                        tname = getattr(tr, "__name__", type(tr).__name__).lower()
+                        val = int(round(float(tr.get_value())))
+                        if friendship is None and "friendship" in tname:
+                            friendship = max(-100, min(100, val))
+                        elif romance is None and "romance" in tname:
+                            romance = max(-100, min(100, val))
+                except Exception:
+                    pass
+
+        has_met = bool(same_household or is_spouse or is_fiance or is_partner or bool(kinship_role))
+        if not has_met and rel is not None:
             try:
                 from relationships.global_relationship_tuning import RelationshipGlobalTuning
                 has_met_bit = getattr(RelationshipGlobalTuning, "HAS_MET_RELATIONSHIP_BIT", None)
@@ -1503,49 +2028,46 @@ class GameBridge(object):
                         has_met = bool(rel.has_bit(has_met_bit))
             except Exception:
                 pass
-        if rel is not None and not has_met:
-            try:
-                known_keys = (
-                    "has_met", "family", "friend", "romantic", "spouse", "engaged",
-                    "significant_other", "acquaintance", "coworker", "roommate",
-                    "neighbor", "despised", "disliked", "enemy", "bff",
-                )
-                bits = []
-                if hasattr(rel, "get_bits"):
-                    try:
-                        bits = list(rel.get_bits(active_info.sim_id))
-                    except TypeError:
-                        bits = list(rel.get_bits())
-                for bit in bits:
-                    bname = getattr(bit, "__name__", str(bit)).lower()
-                    if any(k in bname for k in known_keys):
-                        has_met = True
-                        break
-            except Exception:
-                pass
+        if not has_met:
+            known_keys = (
+                "has_met", "family", "friend", "romantic", "spouse", "married", "engaged",
+                "significant_other", "acquaintance", "coworker", "roommate", "lovebirds",
+                "soulmate", "neighbor", "despised", "disliked", "enemy", "bff",
+            )
+            if any(any(k in b for k in known_keys) for b in raw_bit_names):
+                has_met = True
+        if not has_met and ((friendship is not None and friendship != 0) or (romance is not None and romance != 0)):
+            has_met = True
 
         if not has_met:
             return result
 
+        rel_bits = self._get_rel_bits(rel, active_info, target_info, raw_names=raw_bit_names)
+        if is_spouse and "Супруги" not in rel_bits:
+            rel_bits.insert(0, "Супруги")
+        elif is_fiance and "Помолвлены" not in rel_bits:
+            rel_bits.insert(0, "Помолвлены")
+        if kinship_role and kinship_role not in rel_bits:
+            rel_bits.insert(0, kinship_role)
+
+        is_in_love = bool(
+            (romance is not None and romance >= 40)
+            or any(k in b for b in raw_bit_names for k in ("lovebirds", "soulmate", "lovers", "in_love", "sweethearts", "enamored"))
+        )
+        if is_in_love and "Влюблены" not in rel_bits:
+            rel_bits.append("Влюблены")
+
         result["isAcquaintance"] = True
         result["hasRelationship"] = True
-        if rel is not None:
-            try:
-                result["relBits"] = self._get_rel_bits(rel)
-            except Exception:
-                result["relBits"] = []
-            try:
-                tracker = getattr(rel, "relationship_track_tracker", None)
-                if tracker is not None:
-                    for tr in tracker:
-                        tname = getattr(tr, "__name__", type(tr).__name__).lower()
-                        val = int(round(float(tr.get_value())))
-                        if "friendship" in tname:
-                            result["friendship"] = max(-100, min(100, val))
-                        elif "romance" in tname:
-                            result["romance"] = max(-100, min(100, val))
-            except Exception:
-                pass
+        result["friendship"] = friendship
+        result["romance"] = romance
+        result["relBits"] = rel_bits[:6]
+        result["sentiments"] = self._read_sim_sentiments(rel, target_info.sim_id)
+        result["isSpouse"] = is_spouse
+        result["isFiance"] = is_fiance
+        result["isInLove"] = is_in_love
+        result["marriageStatus"] = "married" if is_spouse else ("engaged" if is_fiance else ("partner" if is_partner else "none"))
+        result["knownTraits"] = self._get_known_traits(active_info, target_info)
         return result
 
     def _collect_sim_interactions(self, sim_inst):
@@ -2805,6 +3327,43 @@ class GameBridge(object):
             r = self.ensure_sims_chatting(sim_id, force=True)
             return {**(r or {}), "confirmed": bool(r and r.get("ok")), "action": "come_closer"}
 
+        # Strict age / kinship / relation safety gate for romantic & intimate actions!
+        active_id_str = ""
+        if IN_TS4:
+            try:
+                cl = services.client_manager().get_first_client()
+                if cl is not None and cl.active_sim_info is not None:
+                    active_id_str = str(cl.active_sim_info.sim_id)
+            except Exception:
+                pass
+        else:
+            active_id_str = str((self.get_snapshot().get("activeSim") or {}).get("id", ""))
+
+        if action_name in ("flirt", "kiss", "romantic", "intimate", "woohoo"):
+            req_adults = action_name in ("intimate", "woohoo")
+            if IN_TS4:
+                cl = services.client_manager().get_first_client()
+                a_info = cl.active_sim_info if cl is not None else None
+                t_info = services.sim_info_manager().get(int(sim_id)) if str(sim_id).isdigit() else None
+                elig = self.evaluate_romantic_eligibility(a_info, t_info, require_adults_only=req_adults)
+            else:
+                snap_a = (self.get_snapshot().get("activeSim") or {})
+                rel_stub = {"relationVerified": bool(target_rel is not None), "isBloodRelated": bool((target_rel or {}).get("isBloodRelated"))}
+                elig = self.evaluate_romantic_eligibility(snap_a, target_rel, rel_stub, require_adults_only=req_adults)
+            if not (elig["intimateAllowed"] if req_adults else elig["romanticAllowed"]):
+                out_ref = {
+                    "ok": False,
+                    "executed": False,
+                    "confirmed": False,
+                    "refused": True,
+                    "action": action_name,
+                    "reasonCode": elig["reasonCode"],
+                    "reasonText": elig["reasonText"],
+                }
+                self.record_action_outcome(active_id_str, sim_id, out_ref)
+                self.log_diagnostic("action", action_name, elig["reasonCode"], "safety_gate_blocked", elig["reasonText"], {"simId": str(sim_id)})
+                return out_ref
+
         # Relationship / hurtful conversation refusal guard for affectionate actions
         conv = conversation_state or {}
         rel = target_rel or {}
@@ -2812,8 +3371,7 @@ class GameBridge(object):
         is_hurt = bool(conv.get("isHostileOrHurt")) or (isinstance(fr, (int, float)) and fr <= -15)
         if action_name in ("hug", "flirt") and is_hurt:
             reason_txt = "персонаж отказался из-за напряжённого или обидного разговора"
-            self.log_diagnostic("action", action_name, "sim_refused_relationship", "hurtful_or_negative_rel", reason_txt, {"simId": str(sim_id), "friendship": fr})
-            return {
+            out_ref = {
                 "ok": False,
                 "executed": False,
                 "confirmed": False,
@@ -2822,9 +3380,14 @@ class GameBridge(object):
                 "reasonCode": "sim_refused_relationship",
                 "reasonText": reason_txt,
             }
+            self.record_action_outcome(active_id_str, sim_id, out_ref)
+            self.log_diagnostic("action", action_name, "sim_refused_relationship", "hurtful_or_negative_rel", reason_txt, {"simId": str(sim_id), "friendship": fr})
+            return out_ref
 
         if not IN_TS4:
-            return {"ok": True, "executed": True, "confirmed": True, "refused": False, "action": action_name, "demo": True}
+            out_demo = {"ok": True, "executed": True, "confirmed": True, "refused": False, "action": action_name, "demo": True}
+            self.record_action_outcome(active_id_str, sim_id, out_demo)
+            return out_demo
 
         try:
             import sims4.resources
@@ -2889,7 +3452,9 @@ class GameBridge(object):
                                     act_line,
                                     sim_id=sim_id,
                                 )
-                            return {"ok": True, "executed": True, "confirmed": True, "refused": False, "action": action_name, "affordanceName": aff_name}
+                            out_ok = {"ok": True, "executed": True, "confirmed": True, "refused": False, "action": action_name, "affordanceName": aff_name}
+                            self.record_action_outcome(active_id_str, sim_id, out_ok)
+                            return out_ok
                         else:
                             tr = getattr(res, "test_result", None)
                             if tr is not None:
@@ -2905,7 +3470,7 @@ class GameBridge(object):
                 "candidatesTried": len(cands),
                 "error": last_err,
             }
-            return {
+            out_fail = {
                 "ok": False,
                 "executed": False,
                 "confirmed": False,
@@ -2914,6 +3479,8 @@ class GameBridge(object):
                 "reasonCode": "game_rejected",
                 "reasonText": reason_txt,
             }
+            self.record_action_outcome(active_id_str, sim_id, out_fail)
+            return out_fail
         except Exception as exc:
             self._last_action_debug = {"action": action_name, "error": str(exc)}
             self.log_diagnostic("action", action_name, "exception", str(exc), "Сбой запуска взаимодействия", {"simId": str(sim_id)})

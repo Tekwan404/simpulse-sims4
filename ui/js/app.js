@@ -985,13 +985,27 @@
         photoMemory: o.photoMemory || null,
         storyChosen: null,
         storyResultText: '',
+        profileData: null,
         profileRelations: null,
         relationsLoading: false,
       };
       this.renderProfileModal();
       if (targetSim && targetSim.id) {
+        this.loadProfileData(targetSim.id);
         this.loadProfileRelations(targetSim.id);
       }
+    },
+
+    async loadProfileData(simId) {
+      const sid = String(simId || '');
+      if (!sid || !this.ui.profileModal) return;
+      try {
+        const res = await B.apiGet('/api/sim/profile?simId=' + encodeURIComponent(sid));
+        if (this.ui.profileModal && String((this.ui.profileModal.sim || {}).id || '') === sid && res && res.ok && res.profile) {
+          this.ui.profileModal.profileData = res.profile;
+          this.renderProfileModal();
+        }
+      } catch (e) {}
     },
 
     async loadProfileRelations(simId) {
