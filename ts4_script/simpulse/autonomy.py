@@ -76,6 +76,44 @@ class SimAutonomyEngine(object):
                 ready.append(c)
         return ready
 
+    def _get_pair_conversation_history(self, actor, active_sim):
+        """Returns (has_history, snippets) strictly for real past conversations between active_sim and actor."""
+        sid = str((actor or {}).get("id", ""))
+        if not sid:
+            return False, []
+        snippets = []
+        with self.store.lock:
+            # 1) Check DM thread with this specific Sim for real user<->Sim turns (ignore unanswered autonomous openers)
+            th = (self.store.data.get("threads") or {}).get("dm_" + sid)
+            if isinstance(th, dict):
+                msgs = th.get("messages") or []
+                has_user_msg = any(m.get("senderId") == "active" for m in msgs)
+                if has_user_msg:
+                    for m in msgs[-6:]:
+                        if m.get("type") == "system_visit":
+                            continue
+                        txt = str(m.get("text") or "").strip()
+                        if txt:
+                            who = (active_sim or {}).get("firstName", "Игрок") if m.get("senderId") == "active" else (actor or {}).get("firstName", "Сим")
+                            snippets.append("{}: {}".format(who, txt[:110]))
+            # 2) Check real non-demo diary entries strictly for this Sim
+            for d in (self.store.data.get("diary") or [])[:40]:
+                if d.get("isDemo"):
+                    continue
+                sim_ids = [str(x) for x in (d.get("simIds") or [])]
+                if sid not in sim_ids:
+                    continue
+                d_txt = str(d.get("text") or "").strip()
+                if not d_txt or d_txt.startswith("(Автономн"):
+                    continue
+                rep_txt = str(d.get("replyText") or "").strip()
+                line = "«{}» → «{}»".format(d_txt[:80], rep_txt[:80]) if rep_txt else "«{}»".format(d_txt[:100])
+                if line not in snippets:
+                    snippets.append(line)
+                if len(snippets) >= 4:
+                    break
+        return (len(snippets) > 0), snippets[-4:]
+
     def _record_incoming_delivered(self, sim_id, now=None):
         now_ts = float(now if now is not None else time.time())
         sid = str(sim_id or "")
@@ -183,6 +221,7 @@ class SimAutonomyEngine(object):
                     return
                 actor = random.choice(feed_pool[:8])
 
+            has_history, pair_history = self._get_pair_conversation_history(actor, active_sim)
             res = None
             if self.backend is not None:
                 res = self.backend.post("/api/ai/autonomous", {
@@ -191,9 +230,13 @@ class SimAutonomyEngine(object):
                     "activeSim": active_sim,
                     "lotName": lot_name,
                     "gameTime": game_time,
+                    "hasHistory": has_history,
+                    "pairHistory": pair_history,
                 }, timeout=20.0)
 
-            text = (res or {}).get("text") or self._local_fallback_text(chosen_kind, actor, lot_name, active_sim=active_sim)
+            text = (res or {}).get("text") or self._local_fallback_text(
+                chosen_kind, actor, lot_name, active_sim=active_sim, has_history=has_history, pair_history=pair_history
+            )
             mode = (res or {}).get("mode", "fallback")
 
             if chosen_kind == "sms":
@@ -219,15 +262,21 @@ class SimAutonomyEngine(object):
         finally:
             self._busy = False
 
-    def _local_fallback_text(self, kind, actor, lot_name, active_sim=None):
+    def _local_fallback_text(self, kind, actor, lot_name, active_sim=None, has_history=False, pair_history=None):
         g = ru_grammar.resolve_gender(actor)
         ag = ru_grammar.resolve_gender(active_sim)
         if kind == "sms":
-            return random.choice([
+            # Never fabricate memories of past conversations when no history exists between this pair!
+            greetings = [
                 ru_grammar.pick(g, "Привет! Как проходит день? Думал заглянуть в парк ближе к вечеру.", "Привет! Как проходит день? Думала заглянуть в парк ближе к вечеру.", "Привет! Как проходит день? Есть идея заглянуть в парк ближе к вечеру."),
-                ru_grammar.pick(ag, "Эй, ты сейчас свободен? Есть отличная идея на выходные!", "Эй, ты сейчас свободна? Есть отличная идея на выходные!", "Эй, есть минутка? Появилась отличная идея на выходные!"),
-                ru_grammar.pick(g, "Только что вспомнил наш последний разговор — напиши, как освободишься!", "Только что вспомнила наш последний разговор — напиши, как освободишься!", "Приятно вспоминать наш последний разговор — напиши, как освободишься!"),
-            ])
+                ru_grammar.pick(ag, "Привет! Как настроение сегодня? Ты сейчас свободен?", "Привет! Как настроение сегодня? Ты сейчас свободна?", "Привет! Как настроение сегодня? Есть минутка поболтать?"),
+                "Привет! Хорошего дня! Напиши, если захочешь поболтать.",
+            ]
+            if has_history and pair_history:
+                greetings.append(
+                    ru_grammar.pick(g, "Привет! Рад, что мы на связи — как у тебя дела?", "Привет! Рада, что мы на связи — как у тебя дела?", "Привет! Как у тебя дела после нашей прошлой беседы?")
+                )
+            return random.choice(greetings)
         if kind == "lot_bubble":
             return random.choice([
                 "Какая сегодня отличная атмосфера здесь, правда?",

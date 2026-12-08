@@ -61,6 +61,8 @@ class GameBridge(object):
         self._diag_log = []
         self._bank_lock = threading.RLock()
         self._processed_transfer_keys = set()
+        self._last_visit_poll = 0.0
+        self._visit_test_summon_hook = None
         self._cached_snapshot = self._demo_snapshot()
 
     def _demo_snapshot(self):
@@ -74,12 +76,16 @@ class GameBridge(object):
                 "timeStr": "19:42",
                 "hour": 19,
                 "minute": 42,
+                "absDay": 0,
                 "isPaused": False,
                 "speed": 1,
             },
             "lot": {
                 "name": "Виллоу Крик · Кипарисовая терраса",
                 "world": "Виллоу Крик",
+                "homeZoneId": "home_1",
+                "currentZoneId": "home_1",
+                "isHomeLot": True,
             },
             "activeSim": {
                 "id": "demo_active",
@@ -714,6 +720,20 @@ class GameBridge(object):
 
             a_sx, a_sy, a_on_scr = self._project_world_to_screen(active_sim, active_info, active_sim, 0, is_active=True)
             nearby_names = [c["name"] for c in contacts if c.get("onLot")][:6]
+            abs_day = 0
+            try:
+                abs_day = int(now_dt.absolute_days())
+            except Exception:
+                abs_day = day_idx
+            cur_zone_id = str(getattr(zone, "id", "") or "")
+            home_zone_id = ""
+            try:
+                hh = active_info.household
+                if hh is not None:
+                    home_zone_id = str(getattr(hh, "home_zone_id", "") or "")
+            except Exception:
+                home_zone_id = ""
+            is_home_lot = bool(cur_zone_id and home_zone_id and cur_zone_id == home_zone_id)
             snap = {
                 "inGame": True,
                 "inLiveMode": True,
@@ -725,6 +745,7 @@ class GameBridge(object):
                     "timeOfDay": self._time_of_day_ru(hour),
                     "hour": hour,
                     "minute": minute,
+                    "absDay": abs_day,
                     "isPaused": bool(is_paused),
                     "speed": self._speed_to_int(cur_speed),
                 },
@@ -732,6 +753,9 @@ class GameBridge(object):
                     "name": lot_name,
                     "world": world_name,
                     "nearbySims": nearby_names,
+                    "homeZoneId": home_zone_id,
+                    "currentZoneId": cur_zone_id,
+                    "isHomeLot": is_home_lot,
                 },
                 "activeSim": {
                     "id": a_id,
@@ -2499,6 +2523,207 @@ class GameBridge(object):
             except Exception as exc:
                 self.log_diagnostic("bank", "transfer", "exception", str(exc), "Ошибка перевода средств", {"simId": sid, "amount": amt})
                 return {"ok": False, "error": "Ошибка перевода: {}".format(exc)}
+
+    def summon_sim_for_visit(self, visit):
+        """Summons an invited Sim onto the current lot using TS4's native VisitSituation (with SimSpawner fallback)."""
+        sid = str(visit.get("simId", "") or "").strip()
+        if callable(self._visit_test_summon_hook):
+            return self._visit_test_summon_hook(visit)
+        if not IN_TS4:
+            return {"ok": True, "arrived": True, "demo": True}
+        if not sid or not sid.isdigit():
+            return {"ok": False, "reason": "Некорректный идентификатор сима."}
+        try:
+            import sims4.resources
+            client = services.client_manager().get_first_client()
+            if client is None or client.active_sim_info is None:
+                return {"ok": False, "reason": "Активный сим недоступен."}
+            active_info = client.active_sim_info
+            sim_info = services.sim_info_manager().get(int(sid))
+            if sim_info is None:
+                return {"ok": False, "reason": "Персонаж не найден в сохранении."}
+
+            # Already on lot -> walk over to greet active Sim
+            existing_inst = self._find_sim_instance(sid)
+            if existing_inst is not None:
+                try:
+                    self.ensure_sims_chatting(sid, force=False)
+                except Exception:
+                    pass
+                return {"ok": True, "arrived": True, "alreadyOnLot": True}
+
+            # Primary: Native TS4 VisitSituation (tuning 16184 = situation_visit)
+            sit_id = None
+            try:
+                from situations.situation_guest_list import SituationGuestList, SituationGuestInfo, SituationInvitationPurpose
+                sit_mgr = services.get_zone_situation_manager()
+                sit_instance_mgr = services.get_instance_manager(sims4.resources.Types.SITUATION)
+                sit_type = sit_instance_mgr.get(sims4.resources.get_resource_key(16184, sims4.resources.Types.SITUATION))
+                if sit_type is None:
+                    for st in sit_instance_mgr.types.values():
+                        sname = getattr(st, "__name__", "").lower()
+                        if sname in ("situation_visit", "visit_situation", "situation_greeted_npc_visiting_npc"):
+                            sit_type = st
+                            break
+                if sit_type is not None and sit_mgr is not None:
+                    guest_list = SituationGuestList(invite_only=True, host_sim_id=active_info.sim_id)
+                    default_job = sit_type.default_job() if hasattr(sit_type, "default_job") else None
+                    if default_job is not None:
+                        guest_info = SituationGuestInfo.construct_from_purpose(
+                            sim_info.sim_id,
+                            default_job,
+                            SituationInvitationPurpose.INVITED,
+                        )
+                        guest_list.add_guest_info(guest_info)
+                        sit_id = sit_mgr.create_situation(
+                            sit_type,
+                            guest_list=guest_list,
+                            user_facing=False,
+                        )
+            except Exception as sit_exc:
+                self.log_diagnostic("visit", "VisitSituation", "sit_error", str(sit_exc), "Ошибка запуска VisitSituation", {"simId": sid})
+                sit_id = None
+
+            if sit_id is not None:
+                return {"ok": True, "arrived": False, "summoning": True, "situationId": str(sit_id)}
+
+            # Secondary fallback: SimSpawner.spawn_sim + create_visit_situation
+            try:
+                from sims.sim_spawner import SimSpawner
+                spawned = SimSpawner.spawn_sim(sim_info)
+                if spawned:
+                    inst = self._find_sim_instance(sid)
+                    if inst is not None:
+                        try:
+                            sit_mgr = services.get_zone_situation_manager()
+                            if sit_mgr is not None and hasattr(sit_mgr, "create_visit_situation"):
+                                sit_mgr.create_visit_situation(inst)
+                        except Exception:
+                            pass
+                        try:
+                            self.ensure_sims_chatting(sid, force=False)
+                        except Exception:
+                            pass
+                        return {"ok": True, "arrived": True, "spawnedDirect": True}
+                    return {"ok": True, "arrived": False, "summoning": True, "spawnedDirect": True}
+            except Exception as sp_exc:
+                self.log_diagnostic("visit", "SimSpawner", "spawn_error", str(sp_exc), "Ошибка спавна сима для визита", {"simId": sid})
+                return {"ok": False, "reason": "Игра не смогла пригласить сима на участок."}
+
+            return {"ok": False, "reason": "Персонаж сейчас недоступен для визита."}
+        except Exception as exc:
+            self.log_diagnostic("visit", "summon_sim_for_visit", "exception", str(exc), "Сбой запуска визита", {"simId": sid})
+            return {"ok": False, "reason": "Не удалось запустить визит в игре."}
+
+    def poll_scheduled_visits(self):
+        """Main-thread observer that triggers scheduled visits at the agreed TS4 game time and confirms arrival/failure."""
+        now = time.time()
+        if IN_TS4 and (now - self._last_visit_poll) < 0.8:
+            return
+        self._last_visit_poll = now
+        try:
+            snap = self._cached_snapshot or {}
+            clk = snap.get("clock") or {}
+            if clk.get("isPaused"):
+                return
+            cur_abs_day = int(clk.get("absDay", 0) or 0)
+            cur_hour = int(clk.get("hour", 0) or 0)
+            cur_min = int(clk.get("minute", 0) or 0)
+            cur_total = cur_abs_day * 1440 + cur_hour * 60 + cur_min
+            game_time_str = "{} {}".format(clk.get("dayShort", "Вс"), clk.get("timeStr", "12:00"))
+            lot_info = snap.get("lot") or {}
+            is_home_lot = bool(lot_info.get("isHomeLot", True))
+
+            with self.store.lock:
+                visits_copy = [dict(v) for v in self.store.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning")]
+
+            for v in visits_copy:
+                vid = v.get("id")
+                sid = str(v.get("simId", ""))
+                tid = v.get("threadId")
+                sim_meta = {
+                    "id": sid,
+                    "name": v.get("simName", "Сим"),
+                    "firstName": v.get("simFirstName") or str(v.get("simName", "Сим")).split(" ")[0],
+                    "gender": v.get("simGender"),
+                }
+
+                def _mark_arrived(visit_rec=v, sm=sim_meta):
+                    self.store.update_visit_status(visit_rec["id"], "arrived")
+                    arr_verb = ru_grammar.pick(sm, "пришёл", "пришла", "на месте")
+                    msg_txt = "✓ {} {} на участок!".format(sm["firstName"], arr_verb)
+                    if visit_rec.get("threadId"):
+                        self.store.append_thread_system_message(
+                            visit_rec["threadId"], msg_txt, msg_type="system_visit",
+                            visit_id=visit_rec["id"], visit_status="arrived", game_time=game_time_str
+                        )
+                    self.show_native_notification(
+                        "visit_arrived_" + str(visit_rec["id"]),
+                        "{} {} в гости".format(sm["firstName"], arr_verb),
+                        "Визит по договорённости ({}) начался.".format(visit_rec.get("displayWhen", "")),
+                        sim_id=sm["id"],
+                    )
+                    self.store.push_event("toast", {"title": "Визит начался", "body": msg_txt})
+
+                def _mark_failed(reason_txt, game_reason="", visit_rec=v, sm=sim_meta):
+                    self.store.update_visit_status(visit_rec["id"], "failed", fail_reason=reason_txt)
+                    self.log_diagnostic("visit", "scheduled_visit", "visit_failed", game_reason or reason_txt, reason_txt, {"visitId": visit_rec["id"], "simId": sm["id"], "when": visit_rec.get("displayWhen")})
+                    msg_txt = "⚠ Визит сорвался: {}".format(reason_txt)
+                    if visit_rec.get("threadId"):
+                        self.store.append_thread_system_message(
+                            visit_rec["threadId"], msg_txt, msg_type="system_visit",
+                            visit_id=visit_rec["id"], visit_status="failed", game_time=game_time_str
+                        )
+                    self.show_native_notification(
+                        "visit_failed_" + str(visit_rec["id"]),
+                        "Визит сорвался · {}".format(sm["firstName"]),
+                        reason_txt,
+                        sim_id=sm["id"],
+                    )
+                    self.store.push_event("toast", {"title": "Визит сорвался", "body": "{} — {}".format(sm["firstName"], reason_txt)})
+
+                if v.get("status") == "scheduled":
+                    target_total = int(v.get("targetTotalMinutes", 0) or 0)
+                    due = bool(v.get("isImmediate")) or (cur_total >= target_total)
+                    if not due:
+                        continue
+                    # If invited home, check whether player is at home lot
+                    if IN_TS4 and v.get("destinationType") == "home" and not is_home_lot:
+                        if cur_total >= target_total + 45:
+                            _mark_failed("вы не находились дома в назначенное время.", "player_not_at_home_lot")
+                        continue
+                    s_res = self.summon_sim_for_visit(v)
+                    if s_res and s_res.get("ok"):
+                        if s_res.get("arrived"):
+                            _mark_arrived()
+                        else:
+                            self.store.update_visit_status(vid, "summoning", extra={"summonStartedAt": now, "fallbackTried": False})
+                    else:
+                        _mark_failed((s_res or {}).get("reason", "персонаж не смог прийти на участок."), str(s_res))
+
+                elif v.get("status") == "summoning":
+                    inst = self._find_sim_instance(sid) if IN_TS4 else None
+                    if inst is not None:
+                        try:
+                            self.ensure_sims_chatting(sid, force=False)
+                        except Exception:
+                            pass
+                        _mark_arrived()
+                        continue
+                    elapsed = now - float(v.get("summonStartedAt") or now)
+                    if IN_TS4 and elapsed >= 18.0 and not v.get("fallbackTried"):
+                        self.store.update_visit_status(vid, "summoning", extra={"fallbackTried": True})
+                        try:
+                            from sims.sim_spawner import SimSpawner
+                            si = services.sim_info_manager().get(int(sid))
+                            if si is not None:
+                                SimSpawner.spawn_sim(si)
+                        except Exception:
+                            pass
+                    elif elapsed >= 35.0:
+                        _mark_failed("персонаж не появился на участке в назначенное время.", "summon_timeout_35s")
+        except Exception as exc:
+            self.log_diagnostic("visit", "poll_scheduled_visits", "poll_exception", str(exc), "Ошибка проверки визитов")
 
     def focus_camera_on_sim(self, sim_id=None):
         """Focuses the live TS4 3D camera smoothly onto a specific Sim (or the active Sim)."""

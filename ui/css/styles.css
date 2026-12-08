@@ -963,6 +963,29 @@ input, textarea {
   white-space: pre-wrap;
   word-break: break-word;
 }
+.msg-system-visit {
+  align-self: center;
+  margin: 4px auto;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  max-width: 92%;
+  background: rgba(75, 141, 255, 0.18);
+  border: 1px solid rgba(110, 175, 255, 0.45);
+  color: #d6e8ff;
+}
+.msg-system-visit.arrived {
+  background: rgba(61, 220, 151, 0.18);
+  border-color: rgba(61, 220, 151, 0.48);
+  color: #c8fce3;
+}
+.msg-system-visit.failed {
+  background: rgba(255, 92, 114, 0.18);
+  border-color: rgba(255, 92, 114, 0.5);
+  color: #ffc5ce;
+}
 .msg-wrap.me .msg-bubble {
   background: linear-gradient(135deg, #4787ff, #6b5bff);
   color: #fff;

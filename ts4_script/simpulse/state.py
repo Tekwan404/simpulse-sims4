@@ -184,6 +184,7 @@ class SimPulseStore(object):
                 "lastIncomingTs": 0,
                 "bySender": {},
             },
+            "scheduledVisits": [],
         }
 
     def _load_or_init(self):
@@ -217,6 +218,8 @@ class SimPulseStore(object):
                     loaded["photos"] = [p for p in loaded["photos"] if not p.get("isDemo")]
                 if not isinstance(loaded.get("autonomyCooldowns"), dict):
                     loaded["autonomyCooldowns"] = {"lastIncomingTs": 0, "bySender": {}}
+                if not isinstance(loaded.get("scheduledVisits"), list):
+                    loaded["scheduledVisits"] = []
                 return loaded
             except Exception:
                 pass
@@ -617,6 +620,74 @@ class SimPulseStore(object):
             bank["transactions"] = bank["transactions"][:100]
             self.save()
             return tx
+
+    def upsert_scheduled_visit(self, visit_dict):
+        """Creates or updates an active scheduled visit for (simId, threadId) and persists to state.json."""
+        with self.lock:
+            visits_list = self.data.setdefault("scheduledVisits", [])
+            sid = str(visit_dict.get("simId", ""))
+            tid = str(visit_dict.get("threadId", ""))
+            # Replace any prior pending scheduled visit for the same Sim in the same thread
+            visits_list[:] = [
+                v for v in visits_list
+                if not (str(v.get("simId", "")) == sid and str(v.get("threadId", "")) == tid and v.get("status") == "scheduled")
+            ]
+            rec = dict(visit_dict)
+            rec.setdefault("id", "vis-" + uuid.uuid4().hex[:8])
+            rec.setdefault("status", "scheduled")
+            rec.setdefault("failReason", "")
+            rec.setdefault("createdAt", int(time.time()))
+            visits_list.insert(0, rec)
+            self.data["scheduledVisits"] = visits_list[:30]
+            self.save()
+            return dict(rec)
+
+    def update_visit_status(self, visit_id, status, fail_reason="", extra=None):
+        with self.lock:
+            for v in self.data.setdefault("scheduledVisits", []):
+                if v.get("id") == visit_id:
+                    v["status"] = status
+                    if fail_reason:
+                        v["failReason"] = fail_reason
+                    if isinstance(extra, dict):
+                        v.update(extra)
+                    self.save()
+                    return dict(v)
+        return None
+
+    def get_active_visits_for_sim(self, sim_id, thread_id=None):
+        sid = str(sim_id or "")
+        tid = str(thread_id or "") if thread_id else None
+        with self.lock:
+            out = []
+            for v in self.data.get("scheduledVisits", []):
+                if v.get("status") not in ("scheduled", "summoning"):
+                    continue
+                if sid and str(v.get("simId", "")) == sid:
+                    out.append(dict(v))
+                elif tid and str(v.get("threadId", "")) == tid:
+                    out.append(dict(v))
+            return out
+
+    def append_thread_system_message(self, thread_id, text, msg_type="system_visit", visit_id=None, visit_status=None, game_time=""):
+        with self.lock:
+            th = self.data.get("threads", {}).get(thread_id)
+            if not th:
+                return None
+            msg = {
+                "id": "sys-" + uuid.uuid4().hex[:8],
+                "type": msg_type,
+                "senderId": "system",
+                "senderName": "SimPulse",
+                "text": str(text or ""),
+                "visitId": visit_id,
+                "visitStatus": visit_status or "scheduled",
+                "timeLabel": game_time or "",
+                "ts": int(time.time()),
+            }
+            th.setdefault("messages", []).append(msg)
+            self.save()
+            return msg
 
     def clear_history(self):
         with self.lock:

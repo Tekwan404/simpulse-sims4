@@ -265,10 +265,20 @@ http.createServer((req, res) => {
       const now = Math.floor(Date.now() / 1000);
       th.messages.push({ id: 'm' + now, senderId: 'active', senderName: 'Sofia Ervin', text: b.text, timeLabel: '20:07', ts: now, inviteCard: b.inviteCard, attachment: b.attachment });
       const p = (b.participants && b.participants[0]) || { id: 'sim_1', name: 'Елена Соколова' };
-      const rText = 'Привет! Очень рада твоему сообщению — давай встретимся у фонтана в парке!';
+      const lowTxt = String(b.text || '').toLowerCase();
+      let rText = 'Привет! Очень рада твоему сообщению — давай встретимся у фонтана в парке!';
+      let sysVisit = null;
+      if (/приход|в\s+гост|домой|18:00/.test(lowTxt)) {
+        rText = 'Согласна на все сто! Буду к шести.';
+        th._scheduledVisit = { id: 'vis_' + now, displayWhen: 'сегодня, 18:00' };
+        sysVisit = { id: 'sys_' + now, type: 'system_visit', senderId: 'system', senderName: 'SimPulse', text: 'Визит запланирован на сегодня, 18:00', visitId: th._scheduledVisit.id, visitStatus: 'scheduled', timeLabel: '20:07', ts: now + 2 };
+      } else if (/жду/.test(lowTxt) && th._scheduledVisit) {
+        rText = `Уже собираюсь! Как и договорились — буду ${th._scheduledVisit.displayWhen}.`;
+      }
       const reply = { id: 'r' + now, senderId: p.id, senderName: p.name, text: rText, timeLabel: '20:07', ts: now + 1 };
       th.messages.push(reply);
-      sendJson({ ok: true, thread: th, replies: [reply], timings: { totalMs: aiDelayMs } });
+      if (sysVisit) th.messages.push(sysVisit);
+      sendJson({ ok: true, thread: th, replies: [reply], scheduledVisit: th._scheduledVisit || null, timings: { totalMs: aiDelayMs } });
     }, aiDelayMs);
   });
 

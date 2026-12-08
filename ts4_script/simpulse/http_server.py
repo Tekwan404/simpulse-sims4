@@ -9,6 +9,7 @@ from socketserver import ThreadingMixIn
 from urllib.parse import urlparse
 
 from simpulse import ru_grammar
+from simpulse import visits
 
 
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
@@ -240,6 +241,7 @@ class SimPulseHTTPServer(object):
                             "rumors": bk["rumors"] or [],
                             "promises": bk["promises"] or [],
                             "bank": parent.store.data.get("bank", {}),
+                            "scheduledVisits": parent.store.data.get("scheduledVisits", []),
                             "approach": parent.bridge.get_approach_state(),
                             "phoneCall": parent.bridge.get_phone_call_state(),
                             "events": parent.store.pop_events(),
@@ -428,9 +430,12 @@ class SimPulseHTTPServer(object):
                     is_grp = bool(body.get("isGroup", False))
                     parts = body.get("participants", [])
                     rel_deltas = []
+                    tid = body.get("threadId", "default")
+                    primary_part = parts[0] if parts else {}
+                    primary_sid = str(primary_part.get("id", "")) if isinstance(primary_part, dict) else ""
+                    active_visits_for_sim = parent.store.get_active_visits_for_sim(primary_sid, thread_id=tid) if not is_grp else []
                     t_bk0 = time.time()
                     if parent.backend and not body.get("simulateError"):
-                        tid = body.get("threadId", "default")
                         with parent.store.lock:
                             existing = parent.store.data["threads"].get(tid, {})
                             hist = list(existing.get("messages", []))[-10:]
@@ -442,9 +447,11 @@ class SimPulseHTTPServer(object):
                             "activeSim": game.get("activeSim", {}),
                             "gameTime": game_time,
                             "lotName": lot_name,
+                            "scheduledVisits": active_visits_for_sim,
                             "scene": {
                                 "timeOfDay": game.get("clock", {}).get("timeOfDay", ""),
                                 "nearbySims": game.get("lot", {}).get("nearbySims", []),
+                                "scheduledVisits": active_visits_for_sim,
                             },
                             "history": hist,
                         }
@@ -485,14 +492,76 @@ class SimPulseHTTPServer(object):
                         ai_replies=ai_replies,
                     )
                     store_ms = int((time.time() - t_st0) * 1000)
+                    # Detect invitation acceptance in DM -> schedule real TS4 visit & post chat confirmation immediately!
+                    scheduled_visit = None
+                    if res.get("ok") and not is_grp and not body.get("simulateError"):
+                        replies_list = res.get("replies") or []
+                        first_reply_text = str(replies_list[0].get("text", "")) if replies_list else ""
+                        parsed_inv = visits.parse_invitation(
+                            body.get("text", ""),
+                            clock_dict=game.get("clock", {}),
+                            lot_name=lot_name,
+                            home_lot_name=lot_name,
+                            invite_card=body.get("inviteCard"),
+                        )
+                        if parsed_inv is None:
+                            # Check previous user message in the same thread (within last 3 min) in case Sim just agreed on follow-up
+                            with parent.store.lock:
+                                th_msgs = list((parent.store.data.get("threads", {}).get(tid) or {}).get("messages", []))
+                            now_s = int(time.time())
+                            for prev_m in reversed(th_msgs[:-2]):
+                                if prev_m.get("senderId") == "active" and (now_s - int(prev_m.get("ts") or 0)) <= 180:
+                                    parsed_inv = visits.parse_invitation(
+                                        prev_m.get("text", ""),
+                                        clock_dict=game.get("clock", {}),
+                                        lot_name=lot_name,
+                                        home_lot_name=lot_name,
+                                        invite_card=prev_m.get("inviteCard"),
+                                    )
+                                    break
+                        if parsed_inv is not None and visits.did_sim_accept_invitation(first_reply_text, ai_reply):
+                            target_contact = parent.bridge._find_contact_dict(primary_sid) or primary_part
+                            sim_name = target_contact.get("name") or (replies_list[0].get("senderName") if replies_list else "Сим")
+                            sim_first = target_contact.get("firstName") or str(sim_name).split(" ")[0]
+                            vis_rec = dict(parsed_inv)
+                            vis_rec.update({
+                                "simId": primary_sid,
+                                "simName": sim_name,
+                                "simFirstName": sim_first,
+                                "simGender": target_contact.get("gender"),
+                                "threadId": tid,
+                            })
+                            scheduled_visit = parent.store.upsert_scheduled_visit(vis_rec)
+                            confirm_text = "Визит запланирован на {}".format(scheduled_visit["displayWhen"])
+                            parent.store.append_thread_system_message(
+                                tid,
+                                confirm_text,
+                                msg_type="system_visit",
+                                visit_id=scheduled_visit["id"],
+                                visit_status="scheduled",
+                                game_time=game_time,
+                            )
+                            with parent.store.lock:
+                                res["thread"] = parent.store.data["threads"].get(tid, res.get("thread"))
+                            res["scheduledVisit"] = scheduled_visit
+
                     # Non-blocking single-batch TS4 main-thread dispatch for deltas + native notification!
                     if res.get("ok"):
                         replies_list = res.get("replies") or []
                         part_by_id = {str(p.get("id", "")): p for p in parts}
-                        def _post_chat_effects(deltas=rel_deltas, reps=replies_list, pmap=part_by_id):
+                        def _post_chat_effects(deltas=rel_deltas, reps=replies_list, pmap=part_by_id, sv=scheduled_visit):
                             for sid, fd, rd in deltas:
                                 parent.bridge.apply_relationship_delta(sid, fd, rd)
-                            if reps:
+                            if sv is not None:
+                                parent.bridge.show_native_notification(
+                                    "visit_sched_" + str(sv.get("id", "")),
+                                    "Визит запланирован",
+                                    "{} придёт {} ({}).".format(sv.get("simFirstName", "Сим"), sv.get("displayWhen", ""), sv.get("locationLabel", "")),
+                                    sim_id=sv.get("simId"),
+                                )
+                                if sv.get("isImmediate"):
+                                    parent.bridge.poll_scheduled_visits()
+                            elif reps:
                                 r0 = reps[0]
                                 sid = str(r0.get("senderId", ""))
                                 sim_obj = pmap.get(sid) or parent.bridge._find_contact_dict(sid) or {"id": sid, "name": r0.get("senderName", "Сим")}

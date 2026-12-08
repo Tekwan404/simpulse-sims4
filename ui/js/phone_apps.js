@@ -196,6 +196,15 @@ window.SimPulsePhoneApps = (function () {
 
     const msgsHtml = msgs.length
       ? msgs.map(m => {
+          if (m.type === 'system_visit') {
+            const st = m.visitStatus || 'scheduled';
+            const icon = st === 'arrived' ? '✓' : (st === 'failed' ? '⚠' : '📅');
+            const label = String(m.text || '').replace(/^[✓⚠📅]\s*/, '');
+            return `
+              <div class="msg-system-visit ${esc(st)}" data-msg-id="${esc(m.id)}" data-visit-id="${esc(m.visitId || '')}">
+                <span>${icon} ${esc(label)}</span>
+              </div>`;
+          }
           const isMe = m.senderId === 'active';
           let statusHtml = '';
           if (isMe) {

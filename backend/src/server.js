@@ -138,7 +138,7 @@ function createServer(opts = {}) {
           userText: body.text || '',
           isGroup: !!body.isGroup,
           groupMembers: participants,
-          scene: body.scene || {},
+          scene: { ...(body.scene || {}), scheduledVisits: body.scheduledVisits || (body.scene && body.scene.scheduledVisits) || [] },
         });
         const tDb0 = Date.now();
         // Persist in SQLite diary as well
@@ -216,6 +216,8 @@ function createServer(opts = {}) {
           activeSim: body.activeSim || { name: 'Игрок' },
           lotName: body.lotName || '',
           gameTime: body.gameTime || '',
+          hasHistory: body.hasHistory,
+          pairHistory: Array.isArray(body.pairHistory) ? body.pairHistory : [],
         });
         let post = null;
         if (kind === 'feed_post') {

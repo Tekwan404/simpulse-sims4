@@ -347,6 +347,7 @@ class SimPulseRuntime(object):
                 job()
             self.bridge.poll_pending_approach()
             self.bridge.poll_phone_call()
+            self.bridge.poll_scheduled_visits()
             self.bridge.refresh_anchors()
             now = time.time()
             if now - self._last_snap_ts >= 0.5:
