@@ -1,0 +1,74 @@
+name: SimPulse checks
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-and-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check JavaScript and TS4 Python syntax
+        run: |
+          find backend ui tools tests -name '*.js' -print0 | xargs -0 -n1 node --check
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+          for p in Path('ts4_script').rglob('*.py'):
+              ast.parse(p.read_bytes(), filename=str(p), feature_version=(3, 7))
+          PY
+      - name: Run offline tests
+        run: |
+          node backend/test_backend.js
+          for f in backend/test_*.js; do
+            if [ "$f" != backend/test_backend.js ]; then node "$f"; fi
+          done
+          for f in tests/test_*.js; do
+            if [ -f "$f" ]; then node "$f"; fi
+          done
+          python -m unittest discover -s tests -p 'test_*.py'
+      - name: Check that a broken assertion fails the build
+        run: |
+          if node backend/test_backend.js --failure-canary >canary.log 2>&1; then
+            cat canary.log
+            exit 1
+          fi
+          grep -F 'Intentional failure canary' canary.log
+          if grep -F 'ALL BACKEND TESTS PASSED' canary.log; then exit 1; fi
+      - name: Generate the game package
+        run: node tools/build_package.js
+  windows-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build without touching Mods or saves
+        shell: powershell
+        run: .\build.ps1 -Version 1.0.13-audit
+      - name: Verify the assembled Windows ZIP and manifest
+        run: python tools/verify_release.py dist/SimPulse-v1.0.13-audit-win64.zip
+      - name: Keep the verified test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: SimPulse-Windows-test-build
+          path: |
+            dist/SimPulse-v1.0.13-audit-win64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7

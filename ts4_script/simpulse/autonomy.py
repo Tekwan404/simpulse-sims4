@@ -33,11 +33,14 @@ class SimAutonomyEngine(object):
     a global incoming cooldown and a per-sender cooldown. Existing threads are always preserved.
     """
 
-    def __init__(self, store, bridge, backend, main_thread_async=None):
+    def __init__(self, store, bridge, backend, main_thread_async=None, scene_reader=None, scene_validator=None):
         self.store = store
         self.bridge = bridge
         self.backend = backend
         self.main_thread_async = main_thread_async
+        self.scene_reader = scene_reader
+        self.scene_validator = scene_validator
+        self._busy_lock = threading.Lock()
         self._last_tick = time.time()
         self._busy = False
 
@@ -86,7 +89,7 @@ class SimAutonomyEngine(object):
             # 1) Check DM thread with this specific Sim for real user<->Sim turns (ignore unanswered autonomous openers)
             th = (self.store.data.get("threads") or {}).get("dm_" + sid)
             if isinstance(th, dict):
-                msgs = th.get("messages") or []
+                msgs = [m for m in th.get("messages", []) if str(m.get("activeSimId","")) == str((active_sim or {}).get("id"))]
                 has_user_msg = any(m.get("senderId") == "active" for m in msgs)
                 if has_user_msg:
                     for m in msgs[-6:]:
@@ -98,7 +101,7 @@ class SimAutonomyEngine(object):
                             snippets.append("{}: {}".format(who, txt[:110]))
             # 2) Check real non-demo diary entries strictly for this Sim
             for d in (self.store.data.get("diary") or [])[:40]:
-                if d.get("isDemo"):
+                if d.get("isDemo") or str(d.get("activeSimId","")) != str((active_sim or {}).get("id")):
                     continue
                 sim_ids = [str(x) for x in (d.get("simIds") or [])]
                 if sid not in sim_ids:
@@ -126,11 +129,8 @@ class SimAutonomyEngine(object):
             self.store.save()
 
     def _notify_native(self, event_id, title, body, sim_id=None):
-        fn = lambda: self.bridge.show_native_notification(event_id, title, body, sim_id=sim_id)
-        if self.main_thread_async is not None:
-            self.main_thread_async(fn)
-        else:
-            fn()
+        # Deliveries already run on the guarded game-thread job.
+        self.bridge.show_native_notification(event_id, title, body, sim_id=sim_id)
 
     def maybe_tick(self):
         settings = self.store.data.get("settings", {})
@@ -150,16 +150,31 @@ class SimAutonomyEngine(object):
         self.trigger_async(kind="auto")
 
     def trigger_async(self, kind="auto"):
-        if self._busy:
-            return False
-        self._busy = True
-        t = threading.Thread(target=self._run_event, args=(kind,), name="SimPulseAutonomy", daemon=True)
+        with self._busy_lock:
+            if self._busy:
+                return False
+            self._busy = True
+        t = threading.Thread(target=self._run_event, args=(kind, self.scene_reader() if self.scene_reader else None), name="SimPulseAutonomy", daemon=True)
         t.start()
         return True
 
-    def _run_event(self, kind):
+    def _deliver_if_current(self, scene, fn):
+        def checked():
+            if self.scene_reader and (not scene or scene != self.scene_reader()):
+                return
+            if self.scene_validator and not self.scene_validator(scene):
+                return
+            fn()
+        if self.main_thread_async is not None:
+            self.main_thread_async(checked)
+        else:
+            checked()
+
+    def _run_event(self, kind, scene=None):
         try:
             snap = self.bridge.get_snapshot()
+            if self.scene_reader and (not scene or str((snap.get("activeSim") or {}).get("id")) != scene[2]):
+                return
             contacts = snap.get("contacts") or []
             if not contacts:
                 return
@@ -200,14 +215,17 @@ class SimAutonomyEngine(object):
                         "lotName": lot_name,
                         "gameTime": game_time,
                     }, timeout=20.0) if self.backend else None
-                    agree_txt = ru_grammar.pick(pair[1], "Согласен! Люблю атмосферу этого района.", "Согласна! Люблю атмосферу этого района.", "Точно! Люблю атмосферу этого района.")
-                    bubbles = (b_res or {}).get("bubbles") or [
-                        {"id": "b-" + uuid.uuid4().hex[:6], "simId": pair[0]["id"], "simName": pair[0]["name"], "text": "Отличный вечер сегодня, правда?"},
-                        {"id": "b-" + uuid.uuid4().hex[:6], "simId": pair[1]["id"], "simName": pair[1]["name"], "text": agree_txt},
-                    ]
-                    for b in bubbles:
-                        b.setdefault("id", "b-" + uuid.uuid4().hex[:6])
-                        self.store.push_event("autonomous_bubble", {"bubble": b})
+                    bubbles = (b_res or {}).get("bubbles") or []
+                    if not (b_res or {}).get("ok") or not bubbles or (b_res or {}).get("mode") in ("fallback", "error"):
+                        return
+                    def banter():
+                        check = self.bridge.check_lot_targets(pair)
+                        if not check or len(check.get("valid") or []) != len(pair) or check.get("error"):
+                            return
+                        for b in bubbles:
+                            b.setdefault("id", "b-" + uuid.uuid4().hex[:6])
+                            self.store.push_event("autonomous_bubble", {"bubble": b})
+                    self._deliver_if_current(scene, banter)
                 return
             elif chosen_kind == "lot_bubble":
                 if not on_lot:
@@ -221,81 +239,54 @@ class SimAutonomyEngine(object):
                     return
                 actor = random.choice(feed_pool[:8])
 
-            has_history, pair_history = self._get_pair_conversation_history(actor, active_sim)
+            public = chosen_kind == "feed_post"
+            has_history, pair_history = (False, []) if public else self._get_pair_conversation_history(actor, active_sim)
             res = None
             if self.backend is not None:
                 res = self.backend.post("/api/ai/autonomous", {
                     "kind": chosen_kind,
-                    "actorSim": actor,
-                    "activeSim": active_sim,
+                    "actorSim": ({k:actor.get(k) for k in ("id", "firstName", "name", "gender")} if public else actor),
+                    "activeSim": ({} if public else active_sim),
                     "lotName": lot_name,
                     "gameTime": game_time,
                     "hasHistory": has_history,
                     "pairHistory": pair_history,
                 }, timeout=20.0)
 
-            text = (res or {}).get("text") or self._local_fallback_text(
-                chosen_kind, actor, lot_name, active_sim=active_sim, has_history=has_history, pair_history=pair_history
-            )
-            mode = (res or {}).get("mode", "fallback")
+            if not res or not res.get("ok") or res.get("mode") in ("fallback", "error") or not res.get("text"):
+                return
+            text = res["text"]
+            mode = res.get("mode", "ai")
 
-            if chosen_kind == "sms":
-                self._record_incoming_delivered(actor.get("id"))
-                self._deliver_autonomous_sms(actor, text, game_time, lot_name, mode)
-            elif chosen_kind == "lot_bubble":
-                self._deliver_autonomous_bubble(actor, text, game_time, lot_name, mode)
-            elif chosen_kind == "call":
-                self._record_incoming_delivered(actor.get("id"))
-                call_ev_id = "auto_call_" + uuid.uuid4().hex[:8]
-                self.store.push_event("incoming_call", {"caller": actor, "greeting": text, "mode": mode, "eventId": call_ev_id})
-                self._notify_native(call_ev_id, ru_grammar.sim_called(actor), text[:140], sim_id=actor.get("id"))
-            elif chosen_kind == "feed_post":
-                # If backend didn't already create the post, save locally
-                if not (res and res.get("post")):
-                    self.store.create_social_post(actor.get("name", "Сим"), lot_name, text)
-                self.store.push_event("toast", {
-                    "title": "Новая запись в ленте · {}".format(actor.get("name", "Сим")),
-                    "body": text[:110],
-                })
+            def deliver():
+                if chosen_kind == "lot_bubble":
+                    check = self.bridge.check_lot_targets([actor])
+                    if not check or not check.get("valid") or check.get("error"):
+                        return
+                if chosen_kind == "sms":
+                    self._record_incoming_delivered(actor.get("id"))
+                    self._deliver_autonomous_sms(actor, text, game_time, lot_name, mode)
+                elif chosen_kind == "lot_bubble":
+                    self._deliver_autonomous_bubble(actor, text, game_time, lot_name, mode)
+                elif chosen_kind == "call":
+                    self._record_incoming_delivered(actor.get("id"))
+                    call_ev_id = "auto_call_" + uuid.uuid4().hex[:8]
+                    self.store.push_event("incoming_call", {"caller": actor, "greeting": text, "mode": mode, "eventId": call_ev_id})
+                    self._notify_native(call_ev_id, ru_grammar.sim_called(actor), text[:140], sim_id=actor.get("id"))
+                elif chosen_kind == "feed_post":
+                    # If backend didn't already create the post, save locally
+                    if not (res and res.get("post")):
+                        self.store.create_social_post(actor.get("name", "Сим"), lot_name, text)
+                    self.store.push_event("toast", {
+                        "title": "Новая запись в ленте · {}".format(actor.get("name", "Сим")),
+                        "body": text[:110],
+                    })
+            self._deliver_if_current(scene, deliver)
         except Exception:
             pass
         finally:
-            self._busy = False
-
-    def _local_fallback_text(self, kind, actor, lot_name, active_sim=None, has_history=False, pair_history=None):
-        g = ru_grammar.resolve_gender(actor)
-        ag = ru_grammar.resolve_gender(active_sim)
-        if kind == "sms":
-            # Never fabricate memories of past conversations when no history exists between this pair!
-            greetings = [
-                ru_grammar.pick(g, "Привет! Как проходит день? Думал заглянуть в парк ближе к вечеру.", "Привет! Как проходит день? Думала заглянуть в парк ближе к вечеру.", "Привет! Как проходит день? Есть идея заглянуть в парк ближе к вечеру."),
-                ru_grammar.pick(ag, "Привет! Как настроение сегодня? Ты сейчас свободен?", "Привет! Как настроение сегодня? Ты сейчас свободна?", "Привет! Как настроение сегодня? Есть минутка поболтать?"),
-                "Привет! Хорошего дня! Напиши, если захочешь поболтать.",
-            ]
-            if has_history and pair_history:
-                greetings.append(
-                    ru_grammar.pick(g, "Привет! Рад, что мы на связи — как у тебя дела?", "Привет! Рада, что мы на связи — как у тебя дела?", "Привет! Как у тебя дела после нашей прошлой беседы?")
-                )
-            return random.choice(greetings)
-        if kind == "lot_bubble":
-            return random.choice([
-                "Какая сегодня отличная атмосфера здесь, правда?",
-                ru_grammar.pick(g, "Кстати, я как раз хотел с тобой кое-что обсудить!", "Кстати, я как раз хотела с тобой кое-что обсудить!", "Кстати, есть кое-что интересное, что стоит обсудить!"),
-                "Надеюсь, день у тебя складывается отлично.",
-            ])
-        if kind == "call":
-            return ru_grammar.pick(
-                g,
-                "Привет! Хотел услышать твой голос — есть минутка поболтать?",
-                "Привет! Хотела услышать твой голос — есть минутка поболтать?",
-                "Привет! Есть минутка поболтать по телефону?",
-            )
-        return ru_grammar.pick(
-            g,
-            "Заглянул сегодня в {} — вокруг столько всего интересного! #SimPulse #Город".format(lot_name),
-            "Заглянула сегодня в {} — вокруг столько всего интересного! #SimPulse #Город".format(lot_name),
-            "Сегодня в {} вокруг столько всего интересного! #SimPulse #Город".format(lot_name),
-        )
+            with self._busy_lock:
+                self._busy = False
 
     def _deliver_autonomous_sms(self, actor, text, game_time, lot_name, mode):
         now = int(time.time())
@@ -315,7 +306,7 @@ class SimAutonomyEngine(object):
             msg_id = "m-" + uuid.uuid4().hex[:8]
             th["messages"].append({
                 "id": msg_id,
-                "senderId": str(actor.get("id", "sim")),
+                "activeSimId": str((self.bridge.get_snapshot().get("activeSim") or {}).get("id") or ""), "senderId": str(actor.get("id", "sim")),
                 "senderName": actor.get("name", "Сим"),
                 "text": text,
                 "timeLabel": game_time,
@@ -326,7 +317,7 @@ class SimAutonomyEngine(object):
             })
             th["unread"] = int(th.get("unread", 0)) + 1
             self.store.data["diary"].insert(0, {
-                "id": "d-" + uuid.uuid4().hex[:8],
+                "activeSimId": str((self.bridge.get_snapshot().get("activeSim") or {}).get("id") or ""), "id": "d-" + uuid.uuid4().hex[:8],
                 "simIds": [str(actor.get("id", ""))],
                 "simNames": [actor.get("name", "Сим")],
                 "source": "phone",
@@ -361,7 +352,7 @@ class SimAutonomyEngine(object):
         }
         with self.store.lock:
             self.store.data["diary"].insert(0, {
-                "id": "d-" + uuid.uuid4().hex[:8],
+                "activeSimId": str((self.bridge.get_snapshot().get("activeSim") or {}).get("id") or ""), "id": "d-" + uuid.uuid4().hex[:8],
                 "simIds": [str(actor.get("id", ""))],
                 "simNames": [actor.get("name", "Сим")],
                 "source": "lot",

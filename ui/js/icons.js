@@ -1,5 +1,9 @@
 // Original SimPulse SVG assets: Twilight City Wallpaper, Glossy App Icons, Nav Glyphs, Stylized Avatars
 window.SimPulseIcons = (function () {
+  const esc = x => String(x == null ? '' : x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const colorOf = (x, fallback) => /^#[0-9a-f]{3}([0-9a-f]{3})?$/i.test(x || '') ? x : fallback;
+  document.addEventListener('load', e => { if (e.target.matches && e.target.matches('img.sim-portrait')) e.target.style.opacity = '1'; }, true);
+  document.addEventListener('error', e => { if (e.target.matches && e.target.matches('img.sim-portrait')) e.target.remove(); }, true);
   function twilightWallpaper(theme, gameHour) {
     const h = (typeof gameHour === 'number') ? gameHour : 20;
     let resolved = theme || 'auto';
@@ -122,7 +126,13 @@ window.SimPulseIcons = (function () {
     more:     glossyIcon('mor', '#475569', '#1e293b', '<rect x="17" y="17" width="12" height="12" rx="3" stroke="none"/><rect x="35" y="17" width="12" height="12" rx="3" stroke="none"/><rect x="17" y="35" width="12" height="12" rx="3" stroke="none"/><rect x="35" y="35" width="12" height="12" rx="3" stroke="none"/>'),
   };
 
+  function actionIcon(paths) {
+    return '<svg aria-hidden="true" focusable="false" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + paths + '</svg>';
+  }
   const NAV = {
+    attach: actionIcon('<path d="M8 13.5l7-7a2.1 2.1 0 013 3l-8 8a3.7 3.7 0 01-5.2-5.2l8.4-8.4a5.2 5.2 0 017.4 7.4l-9.2 9.2"/>'),
+    payment: actionIcon('<rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M3 9.5h18M6.5 15h4"/>'),
+    smile: actionIcon('<circle cx="12" cy="12" r="9"/><path d="M8 14.5q4 4 8 0M8.8 9.3h.1m6.2 0h.1"/>'),
     back: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
     close: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>',
     send: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z"/></svg>',
@@ -132,7 +142,7 @@ window.SimPulseIcons = (function () {
   };
 
   function avatarSvg(name, accent, simId) {
-    const color = accent || '#5b8def';
+    const color = colorOf(accent, '#5b8def');
     const cleanName = String(name || 'Сим').trim();
     const parts = cleanName.split(/\s+/).filter(Boolean);
     const initials = (parts.length >= 2
@@ -143,40 +153,42 @@ window.SimPulseIcons = (function () {
     const sidStr = (simId !== undefined && simId !== null) ? String(simId).trim() : '';
     const isRealId = sidStr.length > 0 && (/^\d{5,}$/.test(sidStr) || /^sim_\d+$/i.test(sidStr));
     const imgTag = isRealId
-      ? `<img src="/api/portrait/${encodeURIComponent(sidStr)}.jpg" alt="" loading="eager" decoding="async" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%;opacity:0;transition:opacity 140ms ease;" onload="this.style.opacity='1'" onerror="this.remove()" />`
+      ? `<img class="sim-portrait" src="/api/portrait/${encodeURIComponent(sidStr)}.jpg" alt="" loading="eager" decoding="async" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%;opacity:0;transition:opacity 140ms ease;" />`
       : '';
 
     return `
-      <div class="sim-avatar-wrap" data-sim-avatar="${sidStr.replace(/"/g, '&quot;')}" style="position:relative;width:100%;height:100%;border-radius:50%;overflow:hidden;background:linear-gradient(135deg,${color},#19233d);display:flex;align-items:center;justify-content:center;">
-        <span style="font-weight:700;font-size:42%;line-height:1;letter-spacing:0.03em;color:#f3f6ff;text-shadow:0 1px 3px rgba(0,0,0,0.45);user-select:none;">${initials.replace(/</g, '&lt;')}</span>
+      <div class="sim-avatar-wrap" data-sim-avatar="${esc(sidStr)}" style="position:relative;width:100%;height:100%;border-radius:50%;overflow:hidden;background:linear-gradient(135deg,${color},#19233d);display:flex;align-items:center;justify-content:center;">
+        <span style="font-weight:700;font-size:42%;line-height:1;letter-spacing:0.03em;color:#f3f6ff;text-shadow:0 1px 3px rgba(0,0,0,0.45);user-select:none;">${esc(initials)}</span>
         ${imgTag}
       </div>`;
   }
 
   function photoCanvasSvg(photo) {
-    if (photo && photo.imageUrl) {
-      return `<img src="${photo.imageUrl}" alt="" style="width:100%;height:100%;object-fit:cover;display:block;" />`;
+    if (photo && /^\/api\/(photo_file|portrait)\/[a-zA-Z0-9_.%/-]+$/.test(photo.imageUrl || '')) {
+      return `<img src="${esc(photo.imageUrl)}" alt="" style="width:100%;height:100%;object-fit:cover;display:block;" />`;
     }
-    const pal = (photo && photo.palette) || ['#162447', '#1f4068', '#e43f5a', '#f6c90e'];
+    photo = photo || {};
+    const pal = ['#162447', '#1f4068', '#e43f5a', '#f6c90e'].map((fallback, i) => colorOf((photo.palette || [])[i], fallback));
+    const photoId = String(photo.id || '').replace(/[^a-z0-9_-]/gi, '');
     return `
       <svg viewBox="0 0 320 200" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
         <defs>
-          <linearGradient id="ph_${photo.id}" x1="0" y1="0" x2="1" y2="1">
+          <linearGradient id="ph_${photoId}" x1="0" y1="0" x2="1" y2="1">
             <stop offset="0%" stop-color="${pal[0]}"/>
             <stop offset="55%" stop-color="${pal[1]}"/>
             <stop offset="100%" stop-color="${pal[2]}"/>
           </linearGradient>
         </defs>
-        <rect width="320" height="200" fill="url(#ph_${photo.id})"/>
+        <rect width="320" height="200" fill="url(#ph_${photoId})"/>
         <circle cx="245" cy="52" r="24" fill="${pal[3] || '#ffd369'}" opacity="0.82"/>
         <path d="M0 155 Q70 112 150 140 T320 125 L320 200 L0 200 Z" fill="rgba(8,14,28,0.68)"/>
         <rect x="44" y="110" width="38" height="90" fill="rgba(6,10,22,0.82)"/>
         <rect x="92" y="92" width="46" height="108" fill="rgba(6,10,22,0.86)"/>
         <rect x="104" y="108" width="8" height="10" fill="#ffe29a" opacity="0.85"/>
         <rect x="120" y="122" width="8" height="10" fill="#ffe29a" opacity="0.85"/>
-        <text x="14" y="186" fill="rgba(255,255,255,0.88)" font-size="11" font-family="Segoe UI, sans-serif">${(photo.lotName || '').slice(0, 32)}</text>
+        <text x="14" y="186" fill="rgba(255,255,255,0.88)" font-size="11" font-family="Segoe UI, sans-serif">${esc(String(photo.lotName || '').slice(0, 32))}</text>
       </svg>`;
   }
 
-  return { twilightWallpaper, APP_ICONS, NAV, avatarSvg, photoCanvasSvg };
+  return { esc, twilightWallpaper, APP_ICONS, NAV, avatarSvg, photoCanvasSvg };
 })();

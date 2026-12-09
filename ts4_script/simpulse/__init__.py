@@ -24,10 +24,10 @@ def _boot_log(msg):
     except Exception:
         pass
 from simpulse.game_bridge import GameBridge
-from simpulse.http_server import SimPulseHTTPServer
+from simpulse.http_server import SimPulseHTTPServer, BridgeFailure
 from simpulse.overlay_launcher import OverlayLauncher
 from simpulse.backend_launcher import BackendLauncher
-from simpulse.backend_client import BackendClient
+from simpulse.backend_client import BackendClient, backend_token
 from simpulse.portraits import PortraitCache
 from simpulse.autonomy import SimAutonomyEngine
 from simpulse.interactions import set_menu_callback, inject_sim_affordance
@@ -199,6 +199,8 @@ def hook_sim_click(runtime):
         def _interceptor(*args, **kwargs):
             global _last_intercepted_sim_choice
             try:
+                if not runtime.overlay_ready():
+                    return _orig_generate_choices(*args, **kwargs)
                 use_native = bool(runtime.store.data.get("settings", {}).get("useNativeSimMenu", False))
                 if use_native:
                     runtime.store.push_event("close_sim_menu", {"reason": "native_mode", "ts": time.time()})
@@ -270,12 +272,12 @@ def hook_native_phone_button(runtime):
         _orig_generate_phone_choices = orig
 
         def _interceptor(*args, **kwargs):
-            if time.time() < _native_phone_bypass_until:
+            if time.time() < _native_phone_bypass_until or not runtime.overlay_ready():
                 return _orig_generate_phone_choices(*args, **kwargs)
             try:
                 runtime.store.push_event("toggle_phone", {})
             except Exception:
-                pass
+                return _orig_generate_phone_choices(*args, **kwargs)
             return True
 
         wrapper = _build_exact_command_wrapper(orig, _interceptor)
@@ -291,41 +293,116 @@ def hook_native_phone_button(runtime):
 
 class SimPulseRuntime(object):
     def __init__(self):
-        self.store = SimPulseStore()
-        self.bridge = GameBridge(self.store)
+        # Never instantiate a global save/store on import. TS4 identifies the
+        # active slot only after persistence and the client have been loaded.
+        self.store = self.bridge = self.backend = self.autonomy = self.ww_watcher = None
         self.launcher = OverlayLauncher(port=41937)
         self.backend_launcher = BackendLauncher(port=41938)
-        self.backend = BackendClient(self.store.data["settings"].get("backendUrl", "http://127.0.0.1:41938"))
-        self.portraits = PortraitCache()
-        self.autonomy = SimAutonomyEngine(self.store, self.bridge, self.backend, main_thread_async=self.run_on_main_thread_async)
-        try:
-            from simpulse.ww_integration import WickedWhimsSceneWatcher
-            self.ww_watcher = WickedWhimsSceneWatcher(self.bridge, self.store, self.backend)
-        except Exception:
-            self.ww_watcher = None
+        self.portraits = None
         self._main_queue = queue.Queue()
-        self._alarm_handle = None
-        self._server = None
+        self._alarm_handle = self._server = self._scene = None
+        self._scene_serial = 0
+        self._last_identity = None
         self._started = False
-        self._last_snap_ts = 0.0
+        self._last_snap_ts = self._next_services = self._next_overlay = 0
+        self._backend_worker = None
+        self._last_service_notice = ""
+        self._closing = False
+
+    def _identity(self):
+        # This method must run on the simulation thread. Never infer a slot
+        # from a username, household, save timestamp or most recent filename.
+        if not IN_TS4:
+            return ("fixture", "fixture", "active", 0)
+        try:
+            svc = services.get_persistence_service()
+            proto = svc.get_save_slot_proto_buff()
+            slot = int(getattr(proto, "slot_id", 0) or 0)
+            zone = services.current_zone()
+            client = services.client_manager().get_first_client()
+            actor = int(client.active_sim_info.sim_id)
+            zid = int(zone.id)
+            if slot > 0 and actor and zid and zone.is_zone_running:
+                return ("slot-" + str(slot), str(zid), str(actor), id(zone))
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            pass
+        return None
+
+    def _live_matches(self, scene):
+        return bool(scene and self._scene == scene and self._identity() == self._last_identity)
+
+    def overlay_ready(self):
+        return bool(self._started and self._server and self._server.overlay_ready()
+                    and self._live_matches(self._scene)
+                    and self.launcher._proc and self.launcher._proc.poll() is None)
+
+    def _refresh_scene(self):
+        ident = self._identity()
+        if ident != self._last_identity:
+            global _last_intercepted_sim_choice
+            _last_intercepted_sim_choice = None
+            self._scene = None
+            self._scene_serial += 1
+            self._last_identity = ident
+        if not ident:
+            return False
+        if self.store is None or self.store.slot_id != ident[0]:
+            self._started = False
+            if self._server:
+                self._server.stop()
+                self._server = None
+            root = os.path.join(get_ts4_docs_dir(), "SimPulseData")
+            store = SimPulseStore.for_slot(ident[0], root_dir=root)
+            bridge = GameBridge(store)
+            backend = BackendClient(store.data["settings"].get("backendUrl"), store.slot_id, backend_token(root))
+            self.store, self.bridge, self.backend = store, bridge, backend
+            self.portraits = PortraitCache()
+            self.autonomy = SimAutonomyEngine(store, bridge, backend, main_thread_async=self.run_on_main_thread_async,
+                                              scene_reader=lambda: self._scene,
+                                              scene_validator=self._live_matches)
+            try:
+                from simpulse.ww_integration import WickedWhimsSceneWatcher
+                self.ww_watcher = WickedWhimsSceneWatcher(bridge, store, backend)
+            except Exception:
+                self.ww_watcher = None
+            self.launcher.capture_dir = os.path.join(root, "pending-captures", self.launcher.capture_nonce)
+            self._next_services = self._next_overlay = 0
+        if not self._scene:
+            self.bridge.refresh_snapshot()
+            self._scene = (ident[0], ident[1], ident[2], str(self._scene_serial))
+        return True
 
     def run_on_main_thread(self, fn, timeout=1.5):
         if not IN_TS4:
             return fn()
-        done = threading.Event()
-        box = {"result": None}
+        done, lock = threading.Event(), threading.Lock()
+        box = {"state": "queued"}
 
         def _job():
+            with lock:
+                if box["state"] != "queued":
+                    return
+                box["state"] = "running"
             try:
                 box["result"] = fn()
-            except Exception:
-                pass
+            except Exception as exc:
+                box["error"] = exc
             finally:
                 done.set()
 
         self._main_queue.put(_job)
-        done.wait(float(timeout))
-        return box["result"]
+        if not done.wait(float(timeout)):
+            with lock:
+                if box["state"] == "queued":
+                    box["state"] = "cancelled"
+                    raise BridgeFailure("main_timeout", "Игра не обработала запрос. Действие отменено.", 503)
+            # Started effects cannot be undone. Keep this worker and its replay
+            # key pending until we have the real result; never send a false failure.
+            if not done.wait(max(float(timeout), 0.1)):
+                raise BridgeFailure("main_pending", "Действие уже началось. Проверьте результат, не создавая новую операцию.", 202)
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
 
     def drain_main_queue(self, limit=16):
         """Drains queued HTTP bridge actions on TS4's main thread (safe to call even while game is paused)."""
@@ -356,6 +433,10 @@ class SimPulseRuntime(object):
 
     def _tick_main_thread(self, _handle):
         try:
+            if not self._refresh_scene():
+                self.drain_main_queue(16)
+                return
+            self._maintain_services()
             self.drain_main_queue(16)
             self.bridge.poll_pending_approach()
             self.bridge.poll_phone_call()
@@ -374,7 +455,6 @@ class SimPulseRuntime(object):
     def start_services(self):
         if self._started:
             return
-        self._started = True
         _boot_log("start_services: starting HTTP server on 127.0.0.1:41937")
         set_menu_callback(self.bridge.on_sim_menu_triggered)
         _, ui_dir = self.launcher.find_overlay_paths()
@@ -390,23 +470,46 @@ class SimPulseRuntime(object):
             main_thread_async=self.run_on_main_thread_async,
             backend=self.backend,
             portraits=self.portraits,
-            autonomy=self.autonomy,
+            autonomy=self.autonomy, token=self.launcher.token,
+            capture_dir=self.launcher.capture_dir, scene_reader=lambda: self._scene,
+            scene_validator=self._live_matches,
         )
-        self._server.start()
-        atexit.register(self.shutdown)
+        self._started = self._server.start()
+        if not self._started:
+            _boot_log("HTTP bind failed; keeping native menus")
+            return False
         _boot_log("start_services: HTTP server listening (ui_dir={})".format(ui_dir))
+
+    def _maintain_services(self):
+        if self._closing:
+            return
+        now = time.monotonic()
+        if not self._started and now >= self._next_services:
+            self._next_services = now + 5.0
+            self.start_services()
+        if self._started and now >= self._next_overlay:
+            self._next_overlay = now + 15.0
+            self.launcher.launch()
+            if not self._backend_worker or not self._backend_worker.is_alive():
+                def ensure(client, store):
+                    ok = self.backend_launcher.ensure_running(client)
+                    msg = "" if ok else self.backend_launcher.last_error
+                    if msg and msg != self._last_service_notice and store is self.store and not self._closing:
+                        store.push_event("toast", {"title":"Сервер SimPulse", "body":msg})
+                        _boot_log(msg)
+                    self._last_service_notice = msg
+                self._backend_worker = threading.Thread(target=ensure,
+                                                        args=(self.backend,self.store), name="SimPulseBackendReady", daemon=True)
+                self._backend_worker.start()
 
     def on_zone_ready(self):
         _boot_log("on_zone_ready: enter")
-        self.start_services()
+        if self._refresh_scene():
+            self._maintain_services()
         inject_sim_affordance()
         hook_native_phone_button(self)
         hook_sim_click(self)
         hook_camera_updates(self)
-        self.bridge.refresh_snapshot()
-        self.bridge.refresh_anchors()
-        self.backend_launcher.ensure_running(self.backend)
-        self.launcher.launch()
         if IN_TS4:
             try:
                 if self._alarm_handle is not None:
@@ -430,6 +533,8 @@ class SimPulseRuntime(object):
         _boot_log("on_zone_ready: done")
 
     def shutdown(self):
+        self._closing = True
+        self._scene = None
         try:
             self.launcher.stop()
         except Exception:
@@ -445,10 +550,11 @@ class SimPulseRuntime(object):
             pass
 
 
-_boot_log("module import: IN_TS4={}".format(IN_TS4))
-_runtime = SimPulseRuntime()
+_runtime = SimPulseRuntime() if IN_TS4 else None
 
 if IN_TS4:
+    _boot_log("module import: TS4")
+    atexit.register(_runtime.shutdown)
     register_commands(_runtime)
 
     # Hook InstanceManager for reliable Sim affordance injection

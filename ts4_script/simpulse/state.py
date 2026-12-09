@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
+import copy
 import json
+import math
+import shutil
 import os
 import random
 import re
@@ -9,7 +12,7 @@ import uuid
 
 
 from simpulse.paths import get_ts4_docs_dir
-from simpulse import ru_grammar
+from simpulse import ru_grammar, visits
 
 
 def _default_data_dir():
@@ -55,23 +58,46 @@ DEFAULT_SETTINGS = {
     "selectedVoice": "Алиса · Тёплый альт",
     "language": "ru",
     "backendUrl": "http://127.0.0.1:41938",
-    "bankLiveMode": True,
+    "bankLiveMode": False,
+    "bankTransfersEnabled": False,
     "wickedWhimsEnabled": False,
 }
 
 
 class SimPulseStore(object):
-    def __init__(self, data_dir=None):
+    @classmethod
+    def for_slot(cls, slot_id, root_dir=None):
+        """Create a new instance; never mutate the store referenced by an older HTTP job."""
+        if slot_id is None:
+            raise ValueError("A save slot is required")
+        return cls(data_dir=root_dir, slot_id=slot_id)
+
+    def __init__(self, data_dir=None, slot_id=None):
         self.lock = threading.RLock()
-        self.data_dir = data_dir or _default_data_dir()
+        self.root_dir = data_dir or _default_data_dir()
+        self.slot_id = str(slot_id) if slot_id is not None else None
+        if self.slot_id is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", self.slot_id):
+            raise ValueError("Invalid save slot identifier")
+        self.data_dir = (os.path.join(self.root_dir, "slots", self.slot_id)
+                         if self.slot_id is not None else self.root_dir)
+        self.revision = 0
+        self.recovery_notice = None
         self.state_path = os.path.join(self.data_dir, "state.json")
         self.data = self._load_or_init()
         self.pending_events = []
         self.active_bubbles = []
 
-    def _initial_data(self):
+    @staticmethod
+    def _fixture_notes():
         return {
-            "settings": dict(DEFAULT_SETTINGS),
+                "world": "Город живёт спокойным ритмом: соседи часто собираются у парка, а по вечерам в центре зажигаются тёплые гирлянды.",
+                "lot": "Уютный дом с просторной гостиной и террасой. Хорошее место для вечерних разговоров.",
+                "household": "Семья строит новые знакомства, развивает навыки и сохраняет важные моменты в дневнике SimPulse.",
+            }
+
+    def _initial_data(self):
+        data = {
+            "settings": copy.deepcopy(DEFAULT_SETTINGS),
             "threads": {},
             "diary": [
                 {
@@ -102,11 +128,7 @@ class SimPulseStore(object):
                 },
             ],
             "photos": [],
-            "notes": {
-                "world": "Город живёт спокойным ритмом: соседи часто собираются у парка, а по вечерам в центре зажигаются тёплые гирлянды.",
-                "lot": "Уютный дом с просторной гостиной и террасой. Хорошее место для вечерних разговоров.",
-                "household": "Семья строит новые знакомства, развивает навыки и сохраняет важные моменты в дневнике SimPulse.",
-            },
+            "notes": self._fixture_notes(),
             "bios": {},
             "rooms": [
                 {
@@ -118,16 +140,7 @@ class SimPulseStore(object):
                     "topic": "Совместная прогулка и обсуждение планов",
                 }
             ],
-            "timers": [
-                {
-                    "id": "timer-demo-1",
-                    "title": "Позвонить соседу",
-                    "minutes": 15,
-                    "remainingSec": 900,
-                    "active": True,
-                    "notifyText": "Пора проверить сообщения и ответить другу.",
-                }
-            ],
+            "timers": [],
             "socialPosts": [
                 {
                     "id": "post-demo-1",
@@ -189,57 +202,110 @@ class SimPulseStore(object):
             "scheduledVisits": [],
         }
 
+        if self.slot_id != "fixture":
+            data.update(diary=[], rooms=[], socialPosts=[], notes={"world": "", "lot": "", "household": ""})
+        return data
+
+    def _read_state(self, path):
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError("Invalid state root")
+        for field in ("settings", "threads", "bios", "notes"):
+            if field in loaded and not isinstance(loaded[field], dict):
+                raise ValueError("Invalid " + field)
+        for field in ("diary", "photos", "timers", "rooms", "socialPosts", "scheduledVisits"):
+            if field in loaded and (not isinstance(loaded[field], list) or
+                                    any(not isinstance(e, dict) for e in loaded[field])):
+                raise ValueError("Invalid " + field)
+        if self.slot_id != "fixture":
+            for key, prefix in (("diary", "demo-diary-"), ("rooms", "room-demo-"), ("socialPosts", "post-demo-")):
+                if key in loaded:
+                    loaded[key] = [row for row in loaded[key] if not row.get("isDemo")
+                                   and not str(row.get("id", "")).startswith(prefix)]
+            # Only discard untouched stock text, never overwrite a player's notes.
+            stock = self._fixture_notes()
+            for key, sample in stock.items():
+                if (loaded.get("notes") or {}).get(key) == sample:
+                    loaded["notes"][key] = ""
+        if "bank" in loaded:
+            bank = loaded["bank"]
+            if not isinstance(bank, dict) or not isinstance(bank.get("transactions", []), list) or not isinstance(bank.get("processedKeys", []), list):
+                raise ValueError("Invalid bank ledger")
+            journal = bank.get("transferJournal", {})
+            if not isinstance(journal, dict) or any(not isinstance(e, dict) or
+                    e.get("status") not in ("pending", "completed", "review", "rolledBack") for e in journal.values()):
+                raise ValueError("Invalid transfer journal")
+        base = self._initial_data()
+        # Ensure all top-level keys exist
+        for k, v in base.items():
+            if k not in loaded:
+                loaded[k] = v
+        for k, v in DEFAULT_SETTINGS.items():
+            if k not in loaded["settings"]:
+                loaded["settings"][k] = copy.deepcopy(v)
+        # Clean legacy demo bank transactions, demo balance, and fake loans
+        bank = loaded.get("bank")
+        if not isinstance(bank, dict):
+            bank = {"transactions": [], "processedKeys": []}
+        bank["transactions"] = [
+            tx for tx in (bank.get("transactions") or [])
+            if not tx.get("isDemo") and "(Демо)" not in str(tx.get("title", ""))
+        ]
+        bank.pop("balance", None)
+        bank.pop("loans", None)
+        if not isinstance(bank.get("processedKeys"), list):
+            bank["processedKeys"] = []
+        loaded["bank"] = bank
+        # Clean legacy fake SVG demo photos
+        if isinstance(loaded.get("photos"), list):
+            loaded["photos"] = [p for p in loaded["photos"] if not p.get("isDemo")]
+        if not isinstance(loaded.get("autonomyCooldowns"), dict):
+            loaded["autonomyCooldowns"] = {"lastIncomingTs": 0, "bySender": {}}
+        if not isinstance(loaded.get("scheduledVisits"), list):
+            loaded["scheduledVisits"] = []
+        loaded["timers"] = [t for t in loaded.get("timers", []) if t.get("id") != "timer-demo-1"]
+        return loaded
+
     def _load_or_init(self):
-        if os.path.isfile(self.state_path):
+        for path in (self.state_path, self.state_path + ".bak"):
+            if not os.path.isfile(path):
+                continue
             try:
-                with open(self.state_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                base = self._initial_data()
-                # Ensure all top-level keys exist
-                for k, v in base.items():
-                    if k not in loaded:
-                        loaded[k] = v
-                for k, v in DEFAULT_SETTINGS.items():
-                    if k not in loaded["settings"]:
-                        loaded["settings"][k] = v
-                # Clean legacy demo bank transactions, demo balance, and fake loans
-                bank = loaded.get("bank")
-                if not isinstance(bank, dict):
-                    bank = {"transactions": [], "processedKeys": []}
-                bank["transactions"] = [
-                    tx for tx in (bank.get("transactions") or [])
-                    if not tx.get("isDemo") and "(Демо)" not in str(tx.get("title", ""))
-                ]
-                bank.pop("balance", None)
-                bank.pop("loans", None)
-                if not isinstance(bank.get("processedKeys"), list):
-                    bank["processedKeys"] = []
-                loaded["bank"] = bank
-                # Clean legacy fake SVG demo photos
-                if isinstance(loaded.get("photos"), list):
-                    loaded["photos"] = [p for p in loaded["photos"] if not p.get("isDemo")]
-                if not isinstance(loaded.get("autonomyCooldowns"), dict):
-                    loaded["autonomyCooldowns"] = {"lastIncomingTs": 0, "bySender": {}}
-                if not isinstance(loaded.get("scheduledVisits"), list):
-                    loaded["scheduledVisits"] = []
+                loaded = self._read_state(path)
+                if self.recovery_notice or path.endswith(".bak"):
+                    loaded["bank"]["needsReview"] = True
                 return loaded
-            except Exception:
-                pass
-        return self._initial_data()
+            except (ValueError, KeyError, TypeError, AttributeError):
+                # Preserve the exact damaged bytes, even if both copies are invalid.
+                damaged = path + ".corrupt-" + uuid.uuid4().hex
+                os.replace(path, damaged)
+                self.recovery_notice = "Состояние SimPulse повреждено, оригинал сохранён: " + os.path.basename(damaged)
+        fresh = self._initial_data()
+        # On an unsaved recovery, quarantined files are the only surviving evidence on the next launch.
+        if (not self.recovery_notice and os.path.isdir(self.data_dir)
+                and any(name.startswith(("state.json.corrupt-", "state.json.bak.corrupt-"))
+                        for name in os.listdir(self.data_dir))):
+            self.recovery_notice = "Состояние SimPulse было повреждено. Проверьте сохранённые копии."
+        if self.recovery_notice:
+            fresh["bank"]["needsReview"] = True
+        return fresh
 
     def save(self):
+        """Atomic write. Report errors to the caller; never acknowledge a failed disk write."""
         with self.lock:
-            try:
-                os.makedirs(self.data_dir, exist_ok=True)
-                tmp = self.state_path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(self.data, f, ensure_ascii=False, indent=2)
-                if os.path.exists(self.state_path):
-                    os.replace(tmp, self.state_path)
-                else:
-                    os.rename(tmp, self.state_path)
-            except Exception:
-                pass
+            os.makedirs(self.data_dir, exist_ok=True)
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False, separators=(",", ":"))
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.isfile(self.state_path):
+                backup = self.state_path + ".bak"
+                shutil.copyfile(self.state_path, backup + ".tmp")
+                os.replace(backup + ".tmp", backup)
+            os.replace(tmp, self.state_path)
+            self.revision += 1
 
     def push_event(self, event_type, payload):
         with self.lock:
@@ -305,17 +371,18 @@ class SimPulseStore(object):
             h = ((h * 31) + ord(ch)) & 0x7FFFFFFF
         return pool[h % len(pool)]
 
-    def get_pair_history(self, sim_id, limit=10):
+    def get_pair_history(self, sim_id, limit=10, active_sim_id=None):
         """Returns recent chronological dialogue strictly for one Sim (non-demo, excluding system cards)."""
         sid = str(sim_id or "").strip()
         if not sid:
             return []
+        actor = str(active_sim_id or "")
         out = []
         with self.lock:
             dm_th = self.data.get("threads", {}).get("dm_" + sid)
             if isinstance(dm_th, dict):
                 for m in (dm_th.get("messages") or []):
-                    if not isinstance(m, dict):
+                    if not isinstance(m, dict) or str(m.get("activeSimId") or "") != actor:
                         continue
                     if m.get("senderId") == "system" or m.get("type") == "system_visit":
                         continue
@@ -331,10 +398,11 @@ class SimPulseStore(object):
             for d in (self.data.get("diary") or []):
                 if not isinstance(d, dict) or d.get("isDemo"):
                     continue
-                if d.get("source") != "lot":
+                if (d.get("source") != "lot" or d.get("isGroup") or str(d.get("activeSimId") or "") != actor
+                        or str(d.get("responderId") or "") != sid):
                     continue
                 sids = [str(x) for x in (d.get("simIds") or [])]
-                if sid not in sids:
+                if sids != [sid]:
                     continue
                 u_txt = str(d.get("text") or "").strip()
                 r_txt = str(d.get("replyText") or "").strip()
@@ -347,8 +415,8 @@ class SimPulseStore(object):
         out.sort(key=lambda x: x.get("ts", 0))
         return out[-limit:]
 
-    def get_recent_sim_replies(self, sim_id, limit=6):
-        hist = self.get_pair_history(sim_id, limit=limit * 2)
+    def get_recent_sim_replies(self, sim_id, limit=6, active_sim_id=None):
+        hist = self.get_pair_history(sim_id, limit=limit * 2, active_sim_id=active_sim_id)
         return [m["text"] for m in hist if m.get("senderId") != "active"][-limit:]
 
     def _generate_local_reply(self, sim_name, text, context="phone", mood="", gender=None, active_gender=None, scheduled_visits=None, recent_replies=None, conversation_state=None, location_context=None, action_outcome=None):
@@ -370,6 +438,8 @@ class SimPulseStore(object):
                 "Отстранись, пожалуйста. После такого разговора мне сначала хочется услышать нормальные извинения.",
             ]
             return self._pick_non_repeating(opts, recent_replies, seed)
+        if act_out and act_out.get("queued"):
+            return "Дай мне секундочку."
         if act_out and not act_out.get("confirmed") and act_out.get("action"):
             return "Сейчас не получилось это сделать — давай чуть позже, когда будет удобнее."
         if is_hurt and not re.search(r"извини|прости", low):
@@ -394,7 +464,9 @@ class SimPulseStore(object):
             )
 
         # 2) Visit / home invitation (checked BEFORE greetings so "Привет, приходи домой к 17:00" accepts!)
-        if re.search(r"приход\w*|заход\w*|заглян\w*|приезжа\w*|приед\w*|в\s+гост\w*|ко\s+мне|к\s+себе|домой|приглаш\w*|на\s+чай|на\s+кофе|на\s+ужин", low):
+        if re.search(r"\bне\s+(?:приходи|заходи|приезжай|надо\s+приходить|заглядывай)", low):
+            return "Хорошо, не приду."
+        if visits.parse_invitation(raw):
             when = self._extract_mentioned_time(raw)
             is_home = bool(re.search(r"домой|ко\s+мне|к\s+себе|у\s+меня|в\s+гост", low))
             place_part = " к тебе домой" if is_home else ""
@@ -518,16 +590,36 @@ class SimPulseStore(object):
             ]
         return self._pick_non_repeating(opts, recent_replies, seed)
 
-    def send_chat_message(self, thread_id, participants, title, is_group, text, active_sim_name, game_time, lot_name, invite_card=None, attachment=None, simulate_error=False, ai_reply=None, ai_replies=None, active_sim_gender=None):
+    @staticmethod
+    def _valid_reply(reply):
+        return (isinstance(reply, dict) and reply.get("mode") == "ai"
+                and isinstance(reply.get("text"), str) and bool(reply["text"].strip()))
+
+    @staticmethod
+    def _no_provider_reply():
+        return {"ok": False, "reasonCode": "ai_unavailable", "retryable": True,
+                "error": "Ответ ИИ не получен. История не изменена; можно повторить."}
+
+    def send_chat_message(self, thread_id, participants, title, is_group, text, active_sim_name, game_time, lot_name, invite_card=None, attachment=None, simulate_error=False, ai_reply=None, ai_replies=None, active_sim_gender=None, active_sim_id=None):
+        actor = str(active_sim_id or "")
         with self.lock:
             if simulate_error:
                 return {"ok": False, "error": "Тестовая ошибка отправки. Текст сохранён — нажмите «Повторить»."}
 
+            incoming_list = ai_replies or ([ai_reply] if ai_reply else [])
+            if self.slot_id != "fixture":
+                allowed = {str(p.get("id")) for p in participants}
+                if (not actor or not incoming_list or not participants
+                        or any(not self._valid_reply(item)
+                               or str((item.get("responder") or ({} if is_group else participants[0])).get("id")) not in allowed
+                               for item in incoming_list)):
+                    return self._no_provider_reply()
             now = int(time.time())
             th = self.data["threads"].get(thread_id)
             if not th:
                 th = {
                     "id": thread_id,
+                    "activeSimId": actor if is_group else None,
                     "title": title,
                     "isGroup": bool(is_group),
                     "participants": participants,
@@ -536,7 +628,15 @@ class SimPulseStore(object):
                 }
                 self.data["threads"][thread_id] = th
 
+            if th.get("isGroup") and str(th.get("activeSimId") or "") != actor:
+                return {"ok": False, "error": "Группа принадлежит другому персонажу."}
+            def prior(sid):
+                return [m.get("text", "") for m in th.get("messages", [])
+                        if str(m.get("activeSimId") or "") == actor and str(m.get("senderId")) == sid
+                        and m.get("type") != "system_visit"][-6:]
             user_msg = {
+                "activeSimId": actor,
+                "threadId": thread_id,
                 "id": "m-" + uuid.uuid4().hex[:8],
                 "senderId": "active",
                 "senderName": active_sim_name or "Вы",
@@ -551,12 +651,11 @@ class SimPulseStore(object):
 
             # Generate 1 or chained 2+ replies (for group threads!)
             replies = []
-            incoming_list = ai_replies if (ai_replies and len(ai_replies) > 0) else ([ai_reply] if ai_reply else [])
             if not incoming_list and participants:
                 responder = participants[0] if not is_group else random.choice(participants)
                 r_sid = str(responder.get("id", ""))
-                prev_reps = [m.get("text", "") for m in th.get("messages", []) if m.get("senderId") not in ("active", "system") and m.get("type") != "system_visit"][-6:]
-                sched_v = [dict(v) for v in self.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning", "arrived") and str(v.get("simId", "")) == r_sid]
+                prev_reps = prior(r_sid)
+                sched_v = [dict(v) for v in self.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning", "arrived") and str(v.get("simId", "")) == r_sid and str(v.get("hostSimId") or "") == actor]
                 incoming_list = [{
                     "responder": responder,
                     "text": self._generate_local_reply(
@@ -571,8 +670,8 @@ class SimPulseStore(object):
                 responder = (item or {}).get("responder") or (participants[0] if participants else {"id": "demo", "name": "Собеседник"})
                 r_name = responder.get("name", "Собеседник")
                 r_id = str(responder.get("id", "demo"))
-                prev_reps = [m.get("text", "") for m in th.get("messages", []) if m.get("senderId") not in ("active", "system") and m.get("type") != "system_visit"][-6:]
-                sched_v = [dict(v) for v in self.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning", "arrived") and str(v.get("simId", "")) == r_id]
+                prev_reps = prior(r_id)
+                sched_v = [dict(v) for v in self.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning", "arrived") and str(v.get("simId", "")) == r_id and str(v.get("hostSimId") or "") == actor]
                 reply_text = (item or {}).get("text") or self._generate_local_reply(
                     r_name, text, context="phone", gender=responder.get("gender"),
                     active_gender=active_sim_gender, scheduled_visits=sched_v, recent_replies=prev_reps,
@@ -580,6 +679,7 @@ class SimPulseStore(object):
                 reply_mode = (item or {}).get("mode", "fallback")
                 promise_txt = (item or {}).get("promise", "")
                 reply_msg = {
+                    "activeSimId": actor, "threadId": thread_id, "responderId": r_id,
                     "id": "m-" + uuid.uuid4().hex[:8],
                     "senderId": r_id,
                     "senderName": r_name,
@@ -601,6 +701,7 @@ class SimPulseStore(object):
                     self.create_timer("Обещание ({}): {}".format(r_name.split(" ")[0], promise_txt[:42]), 30)
 
                 diary_entry = {
+                    "activeSimId": actor, "threadId": thread_id, "responderId": r_id, "isGroup": bool(is_group),
                     "id": "d-" + uuid.uuid4().hex[:8],
                     "simIds": [str(p.get("id", "")) for p in participants],
                     "simNames": [p.get("name", "Сим") for p in participants],
@@ -618,15 +719,17 @@ class SimPulseStore(object):
                 self.data["diary"].insert(0, diary_entry)
 
             self.save()
-            return {"ok": True, "thread": th, "replies": replies}
+            visible = dict(th, messages=[m for m in th["messages"] if str(m.get("activeSimId") or "") == actor])
+            return {"ok": True, "thread": visible, "replies": replies}
 
-    def create_group_thread(self, title, participants):
+    def create_group_thread(self, title, participants, active_sim_id=None):
         with self.lock:
             tid = "grp-" + uuid.uuid4().hex[:8]
             names = [p.get("name", "Сим") for p in participants]
             final_title = title.strip() if title and title.strip() else ", ".join([n.split(" ")[0] for n in names[:3]])
             th = {
                 "id": tid,
+                "activeSimId": str(active_sim_id or ""),
                 "title": final_title or "Новая группа",
                 "isGroup": True,
                 "participants": participants,
@@ -637,26 +740,42 @@ class SimPulseStore(object):
             self.save()
             return th
 
-    def send_lot_say(self, targets, text, active_sim_name, game_time, lot_name, ai_replies=None, active_sim_gender=None, conversation_state=None, location_context=None, action_outcome=None):
+    def send_lot_say(self, targets, text, active_sim_name, game_time, lot_name, ai_replies=None, active_sim_gender=None, conversation_state=None, location_context=None, action_outcome=None, contexts_by_target=None, active_sim_id=None):
+        actor = str(active_sim_id or "")
+        participant_ids = sorted({str(t["id"]) for t in targets[:3] if t.get("id") is not None})
+        thread_id = "lot:" + ",".join(participant_ids)
         with self.lock:
             now = int(time.time())
             bubbles = []
             by_sim = {}
             for ar in (ai_replies or []):
-                by_sim[str(ar.get("simId", ""))] = ar
+                if isinstance(ar, dict):
+                    by_sim[str(ar.get("simId", ""))] = ar
+            if self.slot_id != "fixture" and (not actor or not participant_ids
+                    or any(not self._valid_reply(by_sim.get(sid)) for sid in participant_ids)):
+                return self._no_provider_reply()
             for idx, t in enumerate(targets[:3]):
                 r_name = t.get("name", "Сим")
                 r_id = str(t.get("id", "demo"))
                 ar = by_sim.get(r_id)
+                ctx = (contexts_by_target or {}).get(r_id, {})
+                sc = ctx.get("scene") or {}
+                primary = idx == 0 and not contexts_by_target
+                conv = ctx.get("conversationState", sc.get("conversationState", conversation_state if primary else None))
+                loc = ctx.get("locationContext", sc.get("locationContext", location_context if primary else None))
+                outcome = ctx.get("actionOutcome", sc.get("actionOutcome", action_outcome if primary else None)) or {}
+                status = (ar or {}).get("actionStatus") or outcome.get("status", "")
+                queued = bool((ar or {}).get("actionQueued") or outcome.get("queued") or status == "queued")
                 prev_reps = [
                     d.get("replyText", "") for d in self.data.get("diary", [])
-                    if isinstance(d, dict) and not d.get("isDemo") and r_id in [str(x) for x in (d.get("simIds") or [])] and d.get("replyText")
+                    if d.get("threadId") == thread_id and str(d.get("activeSimId") or "") == actor
+                    and d.get("responderId") == r_id and d.get("replyText") and not d.get("isDemo")
                 ][:6]
-                sched_v = [dict(v) for v in self.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning", "arrived") and str(v.get("simId", "")) == r_id]
+                sched_v = [dict(v) for v in self.data.get("scheduledVisits", []) if v.get("status") in ("scheduled", "summoning", "arrived") and str(v.get("simId", "")) == r_id and str(v.get("hostSimId") or "") == actor]
                 reply_text = (ar or {}).get("text") or self._generate_local_reply(
                     r_name, text, context="lot", mood=t.get("mood", ""), gender=t.get("gender"),
                     active_gender=active_sim_gender, scheduled_visits=sched_v, recent_replies=prev_reps,
-                    conversation_state=conversation_state, location_context=location_context, action_outcome=action_outcome,
+                    conversation_state=conv, location_context=loc, action_outcome=outcome,
                 )
                 reply_mode = (ar or {}).get("mode", "fallback")
                 promise_txt = (ar or {}).get("promise", "")
@@ -670,9 +789,11 @@ class SimPulseStore(object):
                     "mode": reply_mode,
                     "emotion": (ar or {}).get("emotion", "happy"),
                     "action": (ar or {}).get("action", "none"),
-                    "actionAttempted": (ar or {}).get("actionAttempted") or ((action_outcome or {}).get("action") if action_outcome else None),
-                    "actionConfirmed": (ar or {}).get("actionConfirmed") if (ar and "actionConfirmed" in ar) else ((action_outcome or {}).get("confirmed") if action_outcome else None),
-                    "actionFailedReason": (ar or {}).get("actionFailedReason") or ((action_outcome or {}).get("reasonText") if (action_outcome and not action_outcome.get("confirmed")) else ""),
+                    "actionQueued": queued,
+                    "actionStatus": "queued" if queued else status,
+                    "actionAttempted": (ar or {}).get("actionAttempted") or outcome.get("action"),
+                    "actionConfirmed": (ar or {}).get("actionConfirmed") if (ar and "actionConfirmed" in ar) else outcome.get("confirmed"),
+                    "actionFailedReason": "" if queued else ((ar or {}).get("actionFailedReason") or (outcome.get("reasonText") if not outcome.get("confirmed") else "")),
                     "friendshipDelta": (ar or {}).get("friendshipDelta", 0),
                     "romanceDelta": (ar or {}).get("romanceDelta", 0),
                     "newFact": (ar or {}).get("newFact", ""),
@@ -683,6 +804,7 @@ class SimPulseStore(object):
                     "createdAt": time.time(),
                 })
                 diary_entry = {
+                    "activeSimId": actor, "threadId": thread_id, "responderId": r_id, "isGroup": len(participant_ids) > 1,
                     "id": "d-" + uuid.uuid4().hex[:8],
                     "simIds": [r_id],
                     "simNames": [r_name],
@@ -743,8 +865,16 @@ class SimPulseStore(object):
                     elif action == "memory":
                         p["inMemory"] = True
                     elif action == "delete":
+                        # Only files produced by this mod, only inside this slot.
+                        url = str(p.get("imageUrl") or "")
                         photos.pop(i)
                         self.save()
+                        if re.fullmatch(r"/api/photo_file/(?:cap_[a-fA-F0-9]{32}|shot_[A-Za-z0-9_-]+)\.jpg", url) and not any(q.get("imageUrl") == url for q in photos):
+                            owned = os.path.join(self.data_dir, "photos", url.rsplit("/", 1)[-1])
+                            try:
+                                os.remove(owned)
+                            except FileNotFoundError:
+                                pass
                         return {"ok": True, "deleted": True}
                     self.save()
                     return {"ok": True, "photo": p}
@@ -778,18 +908,44 @@ class SimPulseStore(object):
 
     def create_timer(self, title, minutes):
         with self.lock:
-            m = max(1, int(minutes or 5))
+            m = min(60 * 24 * 365, max(1, int(minutes or 5)))
             t = {
                 "id": "timer-" + uuid.uuid4().hex[:8],
                 "title": title or "Напоминание",
                 "minutes": m,
                 "remainingSec": m * 60,
+                "endsAt": time.time() + m * 60,
+                "firedAt": None,
                 "active": True,
-                "notifyText": "Таймер «{}» завершён! (Демо)".format(title or "Напоминание"),
+                "notifyText": "Таймер «{}» завершён!".format(title or "Напоминание"),
             }
             self.data.setdefault("timers", []).insert(0, t)
             self.save()
             return t
+
+    def timer_snapshot(self, now=None):
+        """Absolute real-time deadlines, independent of WebView restarts or polling frequency."""
+        with self.lock:
+            now = time.time() if now is None else float(now)
+            changed, outgoing, result = False, [], []
+            for t in self.data.get("timers", []):
+                if t.get("active") and not t.get("endsAt"):
+                    t["endsAt"] = now + max(0, int(t.get("remainingSec", 0)))
+                    changed = True
+                item = dict(t)
+                if t.get("active"):
+                    item["remainingSec"] = max(0, int(math.ceil(t["endsAt"] - now)))
+                    if item["remainingSec"] == 0:
+                        t.update({"active": False, "remainingSec": 0, "firedAt": now})
+                        item.update(t)
+                        changed = True
+                        outgoing.append(t)
+                result.append(item)
+            if changed:
+                self.save()
+            for t in outgoing:
+                self.push_event("toast", {"title": "Таймер завершён", "body": t["title"]})
+            return result
 
     def create_social_post(self, author, lot, text):
         with self.lock:
@@ -861,7 +1017,8 @@ class SimPulseStore(object):
             # Replace any prior pending scheduled visit for the same Sim in the same thread
             visits_list[:] = [
                 v for v in visits_list
-                if not (str(v.get("simId", "")) == sid and str(v.get("threadId", "")) == tid and v.get("status") == "scheduled")
+                if not (str(v.get("simId", "")) == sid and str(v.get("threadId", "")) == tid and v.get("status") == "scheduled"
+                        and str(v.get("hostSimId") or "") == str(visit_dict.get("hostSimId") or ""))
             ]
             rec = dict(visit_dict)
             rec.setdefault("id", "vis-" + uuid.uuid4().hex[:8])
@@ -886,13 +1043,15 @@ class SimPulseStore(object):
                     return dict(v)
         return None
 
-    def get_active_visits_for_sim(self, sim_id, thread_id=None):
+    def get_active_visits_for_sim(self, sim_id, thread_id=None, active_sim_id=None):
         sid = str(sim_id or "")
         tid = str(thread_id or "") if thread_id else None
         now_s = int(time.time())
         with self.lock:
             out = []
             for v in self.data.get("scheduledVisits", []):
+                if str(v.get("hostSimId") or "") != str(active_sim_id or ""):
+                    continue
                 st = v.get("status")
                 if st not in ("scheduled", "summoning"):
                     if not (st == "arrived" and (now_s - int(v.get("createdAt") or 0)) <= 1800):
@@ -903,12 +1062,14 @@ class SimPulseStore(object):
                     out.append(dict(v))
             return out
 
-    def append_thread_system_message(self, thread_id, text, msg_type="system_visit", visit_id=None, visit_status=None, game_time=""):
+    def append_thread_system_message(self, thread_id, text, msg_type="system_visit", visit_id=None, visit_status=None, game_time="", active_sim_id=None):
         with self.lock:
             th = self.data.get("threads", {}).get(thread_id)
             if not th:
                 return None
+            visit = next((v for v in self.data.get("scheduledVisits", []) if v.get("id") == visit_id), {})
             msg = {
+                "activeSimId": str(visit.get("hostSimId") or active_sim_id or ""), "threadId": thread_id,
                 "id": "sys-" + uuid.uuid4().hex[:8],
                 "type": msg_type,
                 "senderId": "system",

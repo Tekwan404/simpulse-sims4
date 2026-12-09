@@ -23,7 +23,16 @@ namespace SimPulseOverlay
     public class OverlayForm : Form
     {
         private readonly string _uiUrl;
+        private readonly string _bridgeToken = Environment.GetEnvironmentVariable("SIMPULSE_BRIDGE_TOKEN");
+        private readonly string _captureDir = Environment.GetEnvironmentVariable("SIMPULSE_CAPTURE_DIR");
         private readonly int _targetPid;
+        private static bool IsBridgeUri(string value, bool documentOnly)
+        {
+            Uri u;
+            return Uri.TryCreate(value, UriKind.Absolute, out u) && u.Scheme == "http" &&
+                u.Host == "127.0.0.1" && u.Port == 41937 && u.UserInfo.Length == 0 &&
+                (!documentOnly || (u.AbsolutePath == "/ui/index.html" && u.Query.Length == 0));
+        }
         private readonly string _userDataDir;
         private readonly bool _standalone;
 
@@ -81,6 +90,9 @@ namespace SimPulseOverlay
             public int X;
             public int Y;
         }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, uint flags);
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
@@ -232,20 +244,44 @@ namespace SimPulseOverlay
                 }
 
                 Directory.CreateDirectory(_userDataDir);
-                var envOptions = new CoreWebView2EnvironmentOptions("--disable-web-security --allow-file-access-from-files");
-                var env = await CoreWebView2Environment.CreateAsync(null, _userDataDir, envOptions);
+                if (!IsBridgeUri(_uiUrl, true)) throw new InvalidOperationException("Unexpected overlay URL");
+                var env = await CoreWebView2Environment.CreateAsync(null, _userDataDir);
                 await _webView.EnsureCoreWebView2Async(env);
 
                 _webView.DefaultBackgroundColor = Color.Transparent;
                 _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
                 _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
-                _webView.CoreWebView2.Settings.AreDevToolsEnabled = true;
+                _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
                 _webView.CoreWebView2.Settings.IsZoomControlEnabled = false;
 
+                var core = _webView.CoreWebView2;
+                core.NavigationStarting += delegate(object obj, CoreWebView2NavigationStartingEventArgs ev)
+                {
+                    if (!IsBridgeUri(ev.Uri, true)) ev.Cancel = true;
+                    _webViewReady = false;
+                };
+                core.FrameNavigationStarting += delegate(object obj, CoreWebView2NavigationStartingEventArgs ev) { ev.Cancel = true; };
+                core.NewWindowRequested += delegate(object obj, CoreWebView2NewWindowRequestedEventArgs ev) { ev.Handled = true; };
+                core.PermissionRequested += delegate(object obj, CoreWebView2PermissionRequestedEventArgs ev) { ev.State = CoreWebView2PermissionState.Deny; };
+                core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                core.WebResourceRequested += delegate(object obj, CoreWebView2WebResourceRequestedEventArgs ev)
+                {
+                    if (!IsBridgeUri(ev.Request.Uri, false)) {
+                        ev.Response = env.CreateWebResourceResponse(null, 403, "Forbidden", "");
+                        return;
+                    }
+                    var path = new Uri(ev.Request.Uri).AbsolutePath;
+                    if (path == "/api/overlay/heartbeat" && !_standalone &&
+                        (!_overlayVisible || _targetHwnd == IntPtr.Zero || IsIconic(_targetHwnd) || !IsWindow(_targetHwnd) ||
+                         !_webViewReady || _currentHitRects.Count == 0 || !IsRelatedForeground(GetForegroundWindow(), (uint)_targetPid))) {
+                        ev.Response = env.CreateWebResourceResponse(null, 503, "Not ready", "");
+                        return;
+                    }
+                    if (path.StartsWith("/api/", StringComparison.Ordinal) && !string.IsNullOrEmpty(_bridgeToken))
+                        ev.Request.Headers.SetHeader("X-SimPulse-Bridge", _bridgeToken);
+                };
                 _webView.CoreWebView2.WebMessageReceived += CoreWebView2_WebMessageReceived;
                 _webView.CoreWebView2.NavigationCompleted += CoreWebView2_NavigationCompleted;
-                _webViewReady = true;
-
                 _webView.CoreWebView2.Navigate(_uiUrl);
 
                 if (!_standalone)
@@ -268,8 +304,10 @@ namespace SimPulseOverlay
 
         private void CoreWebView2_NavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
         {
+            _webViewReady = e.IsSuccess && IsBridgeUri(_webView.CoreWebView2.Source, true);
             if (_webViewReady && _webView.CoreWebView2 != null)
             {
+                try { _webView.CoreWebView2.PostWebMessageAsString("HOST_READY"); } catch { }
                 int w = _lastClientRect.Width > 0 ? _lastClientRect.Width : this.Width;
                 int h = _lastClientRect.Height > 0 ? _lastClientRect.Height : this.Height;
                 if (w > 200 && h > 150)
@@ -374,6 +412,7 @@ namespace SimPulseOverlay
                 string[] parts = body.Split(';');
                 foreach (string p in parts)
                 {
+                    if (count >= 512) break;
                     if (string.IsNullOrWhiteSpace(p)) continue;
                     char shape = 'R';
                     string coords = p;
@@ -390,7 +429,7 @@ namespace SimPulseOverlay
                             int.TryParse(nums[1], out t) &&
                             int.TryParse(nums[2], out r) &&
                             int.TryParse(nums[3], out b) &&
-                            r > l && b > t)
+                            l >= 0 && t >= 0 && r <= 32768 && b <= 32768 && r > l && b > t)
                         {
                             IntPtr part;
                             if (shape == 'E')
@@ -420,15 +459,16 @@ namespace SimPulseOverlay
                 }
             }
 
-            SetWindowRgn(this.Handle, combined, true);
+            if (SetWindowRgn(this.Handle, combined, true) == 0) DeleteObject(combined);
         }
 
         private void CoreWebView2_WebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
             try
             {
+                if (!_webViewReady || !IsBridgeUri(e.Source, true) || !IsBridgeUri(_webView.CoreWebView2.Source, true)) return;
                 string msg = e.TryGetWebMessageAsString();
-                if (string.IsNullOrEmpty(msg)) return;
+                if (string.IsNullOrEmpty(msg) || msg.Length > 32768) return;
 
                 if (msg.StartsWith("RECTS:"))
                 {
@@ -472,6 +512,7 @@ namespace SimPulseOverlay
                     {
                         SetForegroundWindow(_targetHwnd);
                         Thread.Sleep(40);
+                        if (GetForegroundWindow() != _targetHwnd) return;
                         keybd_event(0x09, 0, 0, UIntPtr.Zero);
                         Thread.Sleep(25);
                         keybd_event(0x09, 0, 0x0002, UIntPtr.Zero);
@@ -693,84 +734,53 @@ namespace SimPulseOverlay
                     }
                 }
 
-                if (string.IsNullOrEmpty(fileName) || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-                    fileName = "shot_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".jpg";
-
-                string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-                string photosDir = Path.Combine(docs, "Electronic Arts", "The Sims 4", "SimPulseData", "photos");
-                Directory.CreateDirectory(photosDir);
-                string outPath = Path.Combine(photosDir, fileName);
-
-                Rectangle bounds = _lastClientRect != Rectangle.Empty ? _lastClientRect : this.Bounds;
-                if (bounds.Width < 100 || bounds.Height < 100) bounds = Screen.PrimaryScreen.Bounds;
-
-                int capX = bounds.Left;
-                int capY = bounds.Top;
-                int capW = bounds.Width;
-                int capH = bounds.Height;
-                if (hasCrop)
-                {
-                    capX = bounds.Left + (int)Math.Round(rx * bounds.Width);
-                    capY = bounds.Top + (int)Math.Round(ry * bounds.Height);
-                    capW = Math.Max(120, (int)Math.Round(rw * bounds.Width));
-                    capH = Math.Max(120, (int)Math.Round(rh * bounds.Height));
-                    if (capX + capW > bounds.Right) capW = Math.Max(120, bounds.Right - capX);
-                    if (capY + capH > bounds.Bottom) capH = Math.Max(120, bounds.Bottom - capY);
-                }
-
-                bool wasVis = this.Visible;
-                if (wasVis) this.Hide();
-                Application.DoEvents();
-                Thread.Sleep(60);
-
-                using (Bitmap raw = new Bitmap(capW, capH))
+                if (!System.Text.RegularExpressions.Regex.IsMatch(fileName ?? "", @"\Acap_[0-9a-f]{32}\.jpg\z") ||
+                    string.IsNullOrEmpty(_captureDir) || !Path.IsPathRooted(_captureDir))
+                    throw new InvalidOperationException("Неверная сессия камеры.");
+                uint pid;
+                RECT rc;
+                if (_standalone || _targetPid <= 0 || !IsWindow(_targetHwnd) || IsIconic(_targetHwnd) ||
+                    !IsWindowVisible(_targetHwnd) || GetWindowThreadProcessId(_targetHwnd, out pid) == 0 || pid != (uint)_targetPid ||
+                    !GetClientRect(_targetHwnd, out rc))
+                    throw new InvalidOperationException("Окно игры недоступно.");
+                int width = rc.Right - rc.Left, height = rc.Bottom - rc.Top;
+                if (width < 100 || height < 100 || (long)width * height > 40000000)
+                    throw new InvalidOperationException("Некорректный размер окна игры.");
+                Directory.CreateDirectory(_captureDir);
+                string outPath = Path.Combine(_captureDir, fileName);
+                // Ask *only the game window* to draw itself. Never sample the desktop,
+                // or hide the overlay: unsupported/exclusive renderers fail closed.
+                using (Bitmap raw = new Bitmap(width, height))
                 {
                     using (Graphics g = Graphics.FromImage(raw))
                     {
-                        g.CopyFromScreen(capX, capY, 0, 0, new Size(capW, capH));
+                        IntPtr dc = g.GetHdc();
+                        try {
+                            if (!PrintWindow(_targetHwnd, dc, 3)) throw new InvalidOperationException("Игра не вернула кадр.");
+                        } finally { g.ReleaseHdc(dc); }
                     }
-                    int maxSide = 1280;
-                    double scale = Math.Min(1.0, (double)maxSide / Math.Max(capW, capH));
-                    int outW = Math.Max(240, (int)Math.Round(capW * scale));
-                    int outH = Math.Max(240, (int)Math.Round(capH * scale));
-                    using (Bitmap resized = new Bitmap(outW, outH))
+                    Rectangle source = new Rectangle(0, 0, width, height);
+                    if (hasCrop) source = Rectangle.Intersect(source, new Rectangle((int)(rx * width), (int)(ry * height),
+                        Math.Max(1, (int)(rw * width)), Math.Max(1, (int)(rh * height))));
+                    if (source.IsEmpty) throw new InvalidOperationException("Область кадра пуста.");
+                    bool hasImage = false;
+                    for (int y = source.Top; y < source.Bottom && !hasImage; y += Math.Max(1, source.Height / 32))
+                        for (int x = source.Left; x < source.Right; x += Math.Max(1, source.Width / 32))
+                        {
+                            Color c = raw.GetPixel(x, y);
+                            if (c.R > 2 || c.G > 2 || c.B > 2) { hasImage = true; break; }
+                        }
+                    if (!hasImage) throw new InvalidOperationException("Игра вернула пустой кадр.");
+                    double scale = Math.Min(1.0, 1280.0 / Math.Max(source.Width, source.Height));
+                    using (Bitmap resized = new Bitmap(Math.Max(1, (int)(source.Width * scale)), Math.Max(1, (int)(source.Height * scale))))
                     {
-                        using (Graphics gr = Graphics.FromImage(resized))
-                        {
+                        using (Graphics gr = Graphics.FromImage(resized)) {
                             gr.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                            gr.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
-                            gr.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-                            gr.DrawImage(raw, 0, 0, outW, outH);
+                            gr.DrawImage(raw, new Rectangle(0, 0, resized.Width, resized.Height), source, GraphicsUnit.Pixel);
                         }
-                        System.Drawing.Imaging.ImageCodecInfo jpgCodec = null;
-                        System.Drawing.Imaging.ImageCodecInfo[] codecs = System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders();
-                        for (int i = 0; i < codecs.Length; i++)
-                        {
-                            if (codecs[i].FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid)
-                            {
-                                jpgCodec = codecs[i];
-                                break;
-                            }
-                        }
-                        if (jpgCodec != null)
-                        {
-                            using (System.Drawing.Imaging.EncoderParameters ep = new System.Drawing.Imaging.EncoderParameters(1))
-                            {
-                                ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 92L);
-                                resized.Save(outPath, jpgCodec, ep);
-                            }
-                        }
-                        else
-                        {
-                            resized.Save(outPath, System.Drawing.Imaging.ImageFormat.Jpeg);
-                        }
+                        using (var stream = new FileStream(outPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                            resized.Save(stream, System.Drawing.Imaging.ImageFormat.Jpeg);
                     }
-                }
-
-                if (wasVis)
-                {
-                    this.Show();
-                    SetWindowPos(this.Handle, HWND_TOPMOST, this.Left, this.Top, this.Width, this.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 }
 
                 if (_webViewReady && _webView.CoreWebView2 != null)

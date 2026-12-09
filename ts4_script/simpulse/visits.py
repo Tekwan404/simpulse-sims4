@@ -4,7 +4,10 @@ import re
 
 
 INVITE_INTENT_RE = re.compile(
-    r"(приход\w*|заход\w*|заглян\w*|приезжа\w*|приед\w*|прид[её]ш\w*|приглаш\w*|в\s+гост\w*|ко\s+мне|к\s+себе|у\s+меня|домой|на\s+чай|на\s+кофе|на\s+ужин|посидим\s+у\s+меня|жду\s+тебя\s+(?:в|к|на|сегодня|завтра)|давай\s+ко\s+мне|come\s+over|visit\s+me)",
+    r"\b(?:приходи(?:те)?|заходи(?:те)?|загляни(?:те)?|приезжай(?:те)?|приедешь|прид[её]шь|приглашаю|"
+    r"жду\s+тебя\s+(?:в|к|на|сегодня|завтра)|давай(?:те)?\s+(?:ко\s+мне|в\s+гости)|"
+    r"(?:пойд[её]м|пошли|го)\s+(?:ко\s+мне|на\s+(?:чай|кофе|ужин))|"
+    r"(?:заглянешь|зайд[её]шь)|come\s+over|visit\s+me)\b",
     re.IGNORECASE,
 )
 
@@ -19,12 +22,12 @@ IMMEDIATE_RE = re.compile(
 )
 
 REFUSAL_RE = re.compile(
-    r"(не\s+смог\w*|не\s+получ\w*|не\s+прид\w*|не\s+выйд\w*|не\s+успе\w*|в\s+другой\s+раз|откаж\w*|извини[,\s]+(?:но\s+)?не|к\s+сожалению[,\s]+не|занят[аоы]?\b|can'?t\s+make\s+it|sorry[,\s]+i\s+can'?t)",
+    r"(\b(?:нет|nope)\b|не\s+(?:могу|сегодня|завтра|сейчас|смогу|хочу|приходи\w*|заходи\w*|приезжай\w*|соглас\w*|буду|готов\w*)\b|не\s+смог\w*|не\s+получ\w*|не\s+прид\w*|не\s+выйд\w*|не\s+успе\w*|в\s+другой\s+раз|откаж\w*|извини[,\s]+(?:но\s+)?не|к\s+сожалению[,\s]+не|занят[аоы]?\b|can'?t\s+make\s+it|sorry[,\s]+i\s+can'?t)",
     re.IGNORECASE,
 )
 
 ACCEPT_RE = re.compile(
-    r"(соглас\w*|на\s+все\s+сто|прид\w*|буду\b|заглян\w*|зайд\w*|приед\w*|обязательно|договорил\w*|конечно|с\s+удовольствием|с\s+радостью|отлично|супер|идёт|идет|хорошо|ладно|увидимся|до\s+встречи|жду\s+не\s+дождусь|давай|окей|\bок\b|sure|sounds\s+good|i'?ll\s+be\s+there)",
+    r"(соглас\w*|на\s+все\s+сто|прид\w*|буду\s+(?:у\s+тебя|там|в\s+гостях)\b|заглян\w*|зайд\w*|приед\w*|обязательно|договорил\w*|конечно|с\s+удовольствием|с\s+радостью|отлично|супер|идёт|идет|хорошо|ладно|увидимся|до\s+встречи|жду\s+не\s+дождусь|давай|окей|\bок\b|sure|sounds\s+good|i'?ll\s+be\s+there)",
     re.IGNORECASE,
 )
 
@@ -54,12 +57,12 @@ def parse_invitation(text, clock_dict=None, lot_name="", home_lot_name="", invit
         return None
 
     has_intent = bool(invite_card) or bool(INVITE_INTENT_RE.search(raw))
-    if not has_intent:
+    if not has_intent or re.search(r"\bне\s+(?:приходи|заходи|приезжай|надо\s+приходить|заглядывай)", raw, re.I):
         return None
 
     clk = clock_dict or {}
     cur_abs_day = int(clk.get("absDay", 0) or 0)
-    cur_hour = int(clk.get("hour", 12) or 12)
+    cur_hour = int(clk["hour"]) if clk.get("hour") is not None else 12
     cur_min = int(clk.get("minute", 0) or 0)
     cur_total = cur_abs_day * 1440 + cur_hour * 60 + cur_min
 
@@ -128,8 +131,9 @@ def parse_invitation(text, clock_dict=None, lot_name="", home_lot_name="", invit
         elif "полночь" in low:
             hour, minute = 0, 0
         else:
-            m_w = re.search(r"(?:в|к|на|около)\s+([а-яё]+)(?:\s+(утра|дня|вечера|ночи))?", low)
-            if m_w and m_w.group(1) in WORD_HOURS:
+            m_w = next((match for match in re.finditer(r"\b(?:в|к|на|около)\s+([а-яё]+)(?:\s+(утра|дня|вечера|ночи))?", low)
+                        if match.group(1) in WORD_HOURS), None)
+            if m_w:
                 h = WORD_HOURS[m_w.group(1)]
                 period = (m_w.group(2) or "").strip()
                 if period == "утра" and h >= 13:
@@ -155,6 +159,9 @@ def parse_invitation(text, clock_dict=None, lot_name="", home_lot_name="", invit
             is_immediate = True
             hour = cur_hour
             minute = cur_min
+
+    if day_offset > 0:
+        is_immediate = False
 
     target_abs_day = cur_abs_day + day_offset
     target_total = target_abs_day * 1440 + hour * 60 + minute
@@ -189,14 +196,14 @@ def parse_invitation(text, clock_dict=None, lot_name="", home_lot_name="", invit
 def did_sim_accept_invitation(reply_text, ai_structured=None):
     """Returns True if the Sim's reply accepts the invitation (and does not refuse).
 
-    Note: an explicit Russian acceptance phrase in `reply_text` is NEVER overridden by
-    a default/stale `visitAccepted: false` from an LLM JSON template.
+    A refusal or uncertainty wins over a template or incidental affirmative word.
     """
     txt = str(reply_text or "").strip()
     if txt and REFUSAL_RE.search(txt):
         return False
-    if txt and ACCEPT_RE.search(txt):
-        return True
-    if isinstance(ai_structured, dict) and ai_structured.get("visitAccepted") is True:
-        return True
-    return False
+    if txt and re.search(r"\b(?:возможно|наверное|может\s+быть|подумаю|посмотрим|не\s+уверен\w*|maybe)\b", txt, re.I):
+        return False
+    structured = ai_structured.get("visitAccepted") if isinstance(ai_structured, dict) else None
+    if structured is False:
+        return False
+    return bool(structured is True or (txt and ACCEPT_RE.search(txt)))

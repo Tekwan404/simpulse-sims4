@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
 import os
 import subprocess
+import secrets
 
 
 class OverlayLauncher(object):
     def __init__(self, port=41937):
         self.port = port
         self._proc = None
+        self.token = secrets.token_hex(32)
+        self.capture_nonce = secrets.token_hex(12)
+        self.capture_dir = None
 
     def find_overlay_paths(self):
         from simpulse.paths import get_ts4_docs_dir
@@ -42,14 +46,18 @@ class OverlayLauncher(object):
         exe, ui = self.find_overlay_paths()
         if not exe:
             return False
+        if not self.capture_dir:
+            return False
         try:
+            os.makedirs(self.capture_dir, exist_ok=True)
             url = "http://127.0.0.1:{}/ui/index.html".format(self.port)
             pid = str(os.getpid())
             creation_flags = 0x08000000  # CREATE_NO_WINDOW
             self._proc = subprocess.Popen(
                 [exe, "--url", url, "--pid", pid],
                 cwd=os.path.dirname(exe),
-                creationflags=creation_flags,
+                creationflags=creation_flags if os.name == "nt" else 0,
+                env=dict(os.environ, SIMPULSE_BRIDGE_TOKEN=self.token, SIMPULSE_CAPTURE_DIR=self.capture_dir),
             )
             return True
         except Exception:

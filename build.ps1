@@ -1,5 +1,6 @@
 param(
-    [switch]$Install
+    [switch]$Install,
+    [ValidatePattern('^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?$')][string]$Version
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,13 +10,17 @@ $overlayOut = Join-Path $dist "SimPulseOverlay"
 $uiSrc = Join-Path $root "ui"
 $uiOut = Join-Path $overlayOut "ui"
 
-$node = "C:\Users\pokam\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe"
-if (-not (Test-Path $node)) {
-    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
-    if ($nodeCmd) { $node = $nodeCmd.Source } else { throw "Node.js not found" }
+$node = $env:SIMPULSE_NODE
+if (-not $node) {
+    $nodeCmd = Get-Command node -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $nodeCmd) { throw "Node.js 24+ not found. Install it or set SIMPULSE_NODE." }
+    $node = $nodeCmd.Source
 }
+& $node -e 'if (+process.versions.node.split(".")[0] < 24) process.exit(1); require("node:sqlite")'
+if ($LASTEXITCODE -ne 0) { throw "SimPulse requires Node.js 24+ with node:sqlite." }
 
-$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw "64-bit .NET Framework C# compiler not found." }
 $wvPkgDir = Join-Path $root "tools\webview2\pkg"
 $wvLib = Join-Path $wvPkgDir "lib\net462"
 $wvNative = Join-Path $wvPkgDir "runtimes\win-x64\native"
@@ -25,7 +30,8 @@ if (-not (Test-Path "$wvLib\Microsoft.Web.WebView2.Core.dll")) {
     $wvDir = Join-Path $root "tools\webview2"
     New-Item -ItemType Directory -Force -Path $wvDir | Out-Null
     $nupkg = Join-Path $wvDir "webview2.nupkg"
-    curl.exe -sSL "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg" -o $nupkg
+    curl.exe -fsSL --retry 2 --max-time 120 "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg" -o $nupkg
+    if ($LASTEXITCODE -ne 0) { throw "WebView2 SDK download failed." }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     if (Test-Path $wvPkgDir) { Remove-Item -Recurse -Force $wvPkgDir }
     [System.IO.Compression.ZipFile]::ExtractToDirectory($nupkg, $wvPkgDir)
@@ -74,6 +80,45 @@ try {
     $zipStream.Dispose()
 }
 
+$distBackend = Join-Path $dist "backend\src"
+New-Item -ItemType Directory -Force -Path $distBackend | Out-Null
+Copy-Item "$root\backend\src\*.js" $distBackend -Force
+
+if ($Version) {
+    $tag = "v" + $Version.TrimStart('v')
+    $zipName = "SimPulse-$tag-win64.zip"
+    $zipPath = Join-Path $dist $zipName
+    $tempPath = Join-Path $dist (".$zipName." + [guid]::NewGuid().ToString("N") + ".tmp")
+    $releaseFiles = @(
+        Get-Item -LiteralPath (Join-Path $dist "SimPulse.package"), (Join-Path $dist "SimPulse.ts4script")
+        Get-ChildItem -LiteralPath $overlayOut -Recurse -File
+        Get-ChildItem -LiteralPath $distBackend -File -Filter "*.js"
+    )
+    $stream = [System.IO.File]::Open($tempPath, [System.IO.FileMode]::CreateNew)
+    try {
+        $release = New-Object System.IO.Compression.ZipArchive($stream, [System.IO.Compression.ZipArchiveMode]::Create, $true)
+        try {
+            foreach ($file in ($releaseFiles | Sort-Object -Property FullName)) {
+                $rel = $file.FullName.Substring($dist.Length + 1).Replace('\', '/')
+                $entry = $release.CreateEntry("SimPulse/$rel", [System.IO.Compression.CompressionLevel]::Optimal)
+                $entry.LastWriteTime = [DateTimeOffset]::Parse("2000-01-01T00:00:00+00:00")
+                $inputStream = [System.IO.File]::OpenRead($file.FullName)
+                try {
+                    $entryStream = $entry.Open()
+                    try { $inputStream.CopyTo($entryStream) } finally { $entryStream.Dispose() }
+                } finally { $inputStream.Dispose() }
+            }
+        } finally { $release.Dispose() }
+    } catch {
+        $stream.Dispose()
+        Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        throw
+    } finally { $stream.Dispose() }
+    Move-Item -LiteralPath $tempPath -Destination $zipPath -Force
+    $sha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$sha  $zipName" | Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS.txt") -Encoding Ascii
+}
+
 Write-Host "Build complete:"
 Get-ChildItem $dist | Select-Object Name, Length
 
@@ -89,6 +134,6 @@ if ($Install) {
     Copy-Item -Recurse -Force $overlayOut $targetOverlay
     $targetBackend = Join-Path $modsDir "backend\src"
     New-Item -ItemType Directory -Force -Path $targetBackend | Out-Null
-    Copy-Item "$root\backend\src\*.js" $targetBackend -Force
+    Copy-Item "$distBackend\*.js" $targetBackend -Force
     Write-Host "Installed SimPulse mod successfully."
 }

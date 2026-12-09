@@ -2,6 +2,10 @@
 (function () {
   const I = window.SimPulseIcons;
   const B = window.SimPulseBridge;
+  const Session = window.SimPulseSession;
+  const esc = I.esc;
+  const terminalAi = r => !!r && r.ok === false && r.mode === 'error' && ['ai_invalid_reply','ai_timeout','ai_unavailable','ai_limit','ai_changed'].includes(r.code);
+  const uid = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   const Ru = window.SimPulseRu || { simLeftLot: (s) => 'Собеседник ушёл с участка.', simDepartedTalk: (s) => 'Собеседник ушёл — разговор на участке завершён.', callGreeting: () => 'Алло! Привет, здорово, что удалось дозвониться. Как ты?' };
   const S = window.SimPulseSounds || { setEnabled(){}, tap(){}, unlock(){}, msgSend(){}, msgRecv(){}, shutter(){}, startRingtone(){}, stopRingtone(){} };
   const PhoneApps = window.SimPulsePhoneApps;
@@ -11,10 +15,10 @@
     state: {
       game: {
         inGame: false,
-        inLiveMode: true,
-        clock: { dayShort: 'Вс', dayFull: 'Воскресенье', timeStr: '19:42', isPaused: false },
-        lot: { name: 'Виллоу Крик', world: 'Виллоу Крик' },
-        activeSim: { id: 'demo_active', name: 'София Морозова', firstName: 'София', mood: 'Вдохновение', funds: 21450, traits: ['Творческая', 'Дружелюбная'], bio: '', accent: '#5b8def' },
+        inLiveMode: false,
+        clock: { dayShort: '', dayFull: '', timeStr: '—', isPaused: false },
+        lot: { name: 'Ожидание игры', world: '' },
+        activeSim: { id: '', name: '', funds: 0, traits: [] },
         contacts: [],
       },
       settings: { animations: true, bubbleSize: 'medium', phoneTheme: 'midnight', phoneCase: 'titanium', bubbleOpacity: 0.94, topNotifications: true, backendUrl: 'http://127.0.0.1:41938' },
@@ -24,14 +28,13 @@
       photos: [],
       notes: {},
       bios: {},
-      rooms: [],
       timers: [],
       socialPosts: [],
       feedTrends: [],
       feedNotifications: [],
       rumors: [],
       promises: [],
-      bank: { balance: 14850, transactions: [], loans: [] },
+      bank: { balance: 0, transactions: [], loans: [] },
     },
     ui: {
       phoneOpen: false,
@@ -41,7 +44,6 @@
       incomingCall: null,
       activeCall: null,
       activeCallTimer: null,
-      activeRoomId: null,
       settingsOpen: false,
       simMenuTarget: null,
       simMenuPreview: null,
@@ -59,7 +61,7 @@
       toast: null,
       toastTimer: null,
       // App sub-state
-      chatDrafts: {},
+      chatDrafts: {}, draftThreads: Object.create(null),
       chatErrors: {},
       chatTyping: {},
       chatPending: {},
@@ -76,6 +78,9 @@
       cameraCapturing: false,
       cameraFlash: false,
       bankTransferBusy: false,
+      scope: '', bridgeMode: 'loading', sceneId: '', lastSnapshotAt: 0,
+      bankIntent: null, clearHistoryArmed: false, clearHistoryBusy: false,
+      pendingTurns: Object.create(null), streamEnabled: false, streamDrafts: Object.create(null),
       bankRecipientId: null,
       bankAmountDraft: '250',
       photoTab: 'all',
@@ -95,6 +100,34 @@
       _refreshing: false,
     },
 
+    persistDrafts() {
+      const descriptors = Object.create(null);
+      for (const [id, text] of Object.entries(this.ui.chatDrafts)) {
+        const th = this.state.threads[id] || this.ui.draftThreads[id];
+        if (!text || !th) continue;
+        descriptors[id] = {id, title:th.title, isGroup:!!th.isGroup,
+          participants:(th.participants || []).map(p=>({id:p.id,name:p.name,accent:p.accent})), unread:0,messages:[]};
+      }
+      this.ui.draftThreads = descriptors;
+      return Session.write(this.ui.scope, 'drafts:' + String((this.state.game.activeSim || {}).id || ''), {
+        chat: this.ui.chatDrafts, threads:descriptors, say: this.ui.sayDrafts, feed: this.ui.feedDraft,
+        pending: this.ui.chatPending, pendingTurns: this.ui.pendingTurns, streamEnabled: this.ui.streamEnabled === true
+      });
+    },
+    turnId(kind, parts) {
+      const key = JSON.stringify([kind, this.ui.sceneId, this.state.game.activeSim && this.state.game.activeSim.id, parts]);
+      if (!this.ui.pendingTurns[key]) { this.ui.pendingTurns[key] = uid(); this.persistDrafts(); }
+      return this.ui.pendingTurns[key];
+    },
+    finishTurn(id) {
+      for (const key of Object.keys(this.ui.pendingTurns)) if (this.ui.pendingTurns[key] === id) delete this.ui.pendingTurns[key];
+      this.persistDrafts();
+    },
+    setBankIntent(intent) {
+      if (!Session.write(this.ui.scope, 'bank', intent)) return false;
+      this.ui.bankIntent = intent;
+      return true;
+    },
     getTotalUnread() {
       let n = 0;
       for (const th of Object.values(this.state.threads || {})) {
@@ -147,7 +180,7 @@
       if (this.ui.islandTimer) { clearTimeout(this.ui.islandTimer); this.ui.islandTimer = null; }
       el.classList.add('expanded');
       el.innerHTML = `
-        <span class="island-live-text">${text}</span>
+        <span class="island-live-text">${esc(text)}</span>
         ${o.eq ? '<span class="island-eq"><i></i><i></i><i></i></span>' : '<span class="island-lens"></span>'}`;
       if (!o.sticky) {
         this.ui.islandTimer = setTimeout(() => this.hideIsland(), o.duration || 2800);
@@ -166,14 +199,14 @@
       if (this.ui._inputPauseActive) return;
       this.ui._inputPauseActive = true;
       this.ui._inputPauseSource = source || 'input';
-      try { B.apiPost('/api/game/pause', {}); } catch (e) {}
+      B.apiPost('/api/game/pause', {}).catch(() => {});
     },
 
     endInputPause() {
       if (!this.ui._inputPauseActive) return;
       this.ui._inputPauseActive = false;
       this.ui._inputPauseSource = null;
-      try { B.apiPost('/api/game/restore_speed', {}); } catch (e) {}
+      B.apiPost('/api/game/restore_speed', {}).catch(() => {});
     },
 
     openSimMenu(sim, eventTs) {
@@ -297,7 +330,7 @@
       const h = window.innerHeight || 864;
       const scale = Math.max(0.75, Math.min(1.22, h / 864));
       document.documentElement.style.setProperty('--ui-scale', scale.toFixed(3));
-      try { B.apiPost('/api/viewport', { width: w, height: h }); } catch (e) {}
+      B.apiPost('/api/viewport', { width: w, height: h }).catch(() => {});
       B.syncHitRects();
     },
 
@@ -344,14 +377,7 @@
     },
 
     openApp(appId) {
-      if (appId === 'incoming_demo') {
-        this.triggerIncomingCall();
-        return;
-      }
-      if (appId === 'profile_link') {
-        this.openProfileModal(this.state.game.activeSim);
-        return;
-      }
+      if (!['messages','contacts','feed','camera','photos','settings','bank','timers'].includes(appId)) return;
       if (appId === 'camera') {
         this.openCameraViewfinder();
         return;
@@ -479,7 +505,6 @@
       switch (route.screen) {
         case 'lock':       html = PhoneApps.renderLock(this); break;
         case 'home':       html = PhoneApps.renderHome(this); break;
-        case 'more':       html = PhoneApps.renderMore(this); break;
         case 'messages':   html = PhoneApps.renderMessagesInbox(this); break;
         case 'thread':     html = PhoneApps.renderChatThread(this, route.threadId); break;
         case 'contacts':   html = PhoneApps.renderContacts(this); break;
@@ -487,10 +512,9 @@
         case 'photos':     html = PhoneApps.renderPhotos(this); break;
         case 'feed':       html = PhoneApps.renderFeed(this); break;
         case 'bank':       html = PhoneApps.renderBank(this); break;
-        case 'rooms':      html = PhoneApps.renderRooms(this); break;
         case 'timers':     html = PhoneApps.renderTimers(this); break;
         case 'settings':   html = PhoneApps.renderPhoneSettings(this); break;
-        default:           html = PhoneApps.renderCategoryStub(this, route.screen); break;
+        default:           html = PhoneApps.renderHome(this); break;
       }
 
       content.innerHTML = html;
@@ -532,16 +556,10 @@
         sh.innerHTML = `
           <div style="display:flex;justify-content:space-between;align-items:center;"><b>Вложить фото</b><button class="icon-btn" data-act="close-sheet">${I.NAV.close}</button></div>
           ${photos.map(p => `
-            <div class="list-row" data-act="attach-photo" data-id="${p.id}">
+            <div class="list-row" data-act="attach-photo" data-id="${esc(p.id)}">
               <div style="width:44px;height:30px;border-radius:6px;overflow:hidden;">${I.photoCanvasSvg(p)}</div>
-              <div class="row-main"><div class="row-title">${p.title}</div><div class="row-sub">${p.lotName}</div></div>
+              <div class="row-main"><div class="row-title">${esc(p.title)}</div><div class="row-sub">${esc(p.lotName)}</div></div>
             </div>`).join('')}`;
-      } else if (type === 'gift') {
-        sh.innerHTML = `
-          <div style="display:flex;justify-content:space-between;align-items:center;"><b>Подарок / перевод</b><span class="demo-pill">Демо</span><button class="icon-btn" data-act="close-sheet">${I.NAV.close}</button></div>
-          <div style="font-size:11.5px;color:var(--text-dim);">Демонстрационная форма — бюджет семьи в игре не меняется.</div>
-          <button class="btn btn-primary" data-act="send-demo-gift" data-val="Кофе и круассан (§25)">☕ Отправить кофе (§25)</button>
-          <button class="btn" data-act="send-demo-gift" data-val="Перевод §150 (Демо)">💸 Перевести §150 (Демо)</button>`;
       }
       B.syncHitRects();
     },
@@ -801,8 +819,8 @@
         <div class="top-toast hit-target">
           <div style="font-size:18px;">✦</div>
           <div style="flex:1;">
-            <div style="font-size:12px;font-weight:700;">${this.ui.toast.title}</div>
-            <div style="font-size:11px;color:var(--text-dim);">${this.ui.toast.body || ''}</div>
+            <div style="font-size:12px;font-weight:700;">${esc(this.ui.toast.title)}</div>
+            <div style="font-size:11px;color:var(--text-dim);">${esc(this.ui.toast.body)}</div>
           </div>
         </div>`;
       B.syncHitRects();
@@ -813,12 +831,48 @@
       if (this.ui._refreshing) return;
       this.ui._refreshing = true;
       try {
-        const data = await B.apiGet('/api/state');
-        this.state.game = data.game || this.state.game;
+        const query = new URLSearchParams();
+        if (this.ui.stateVersion != null) query.set('since', this.ui.stateVersion);
+        if (this.ui.feedVersion != null) query.set('sinceFeed', this.ui.feedVersion);
+        const data = await B.apiGet('/api/state' + (query.toString() ? '?' + query.toString() : ''));
+        if (!data || !data.game) throw new Error('Нет состояния игры');
+        const scope = Session.scope(data.saveSlot);
+        const oldActor = String((this.state.game.activeSim || {}).id || '');
+        const newActor = String((data.game.activeSim || {}).id || '');
+        if (this.ui.scope && (scope !== this.ui.scope || newActor !== oldActor || String(data.sceneId || '') !== this.ui.sceneId)) {
+          // Recreate all transient panels, callbacks and in-flight requests. Never merge saves.
+          this.ui.lastSnapshotAt = 0;
+          window.location.reload();
+          return;
+        }
+        if (scope && this.ui.scope !== scope) {
+          const drafts = Session.read(scope, 'drafts:' + newActor, {});
+          this.ui.streamEnabled = drafts.streamEnabled === true;
+          this.ui.pendingTurns = Object.assign(Object.create(null), drafts.pendingTurns || {});
+          this.ui.chatPending = Object.assign(Object.create(null), drafts.pending || {});
+          // A restart is not proof of failure. Keep the original request receipt for manual retry.
+          for (const list of Object.values(this.ui.chatPending)) for (const item of list) {
+            if (item.status === 'pending') { item.status = 'failed'; item.errorText = 'Нет подтверждения. Можно проверить тот же запрос.'; }
+          }
+          this.ui.draftThreads = Object.assign(Object.create(null), drafts.threads || {});
+          this.ui.chatDrafts = Object.assign(Object.create(null), drafts.chat || {});
+          this.ui.sayDrafts = Object.assign(Object.create(null), drafts.say || {});
+          this.ui.feedDraft = String(drafts.feed || '');
+          this.ui.scope = scope;
+          this.ui.bankIntent = Session.read(scope, 'bank', null);
+        }
+        this.ui.sceneId = String(data.sceneId || '');
+        this.ui.bridgeMode = data.preview === true ? 'preview' : B.hasHost && data.game.inGame && scope ? 'live' : 'waiting';
+        this.state.wickedWhimsInstalled = data.wickedWhimsInstalled === true || data.game.wickedWhimsInstalled === true;
+        B.setSaveSlot(scope, data.game.activeSim && data.game.activeSim.id, this.ui.sceneId);
+        this.state.game = data.game;
         this.state.backend = data.backend || this.state.backend;
         this.state.settings = data.settings || this.state.settings;
         // Preserve any thread currently awaiting an AI response so optimistic bubbles never vanish
-        const incomingThreads = data.threads || {};
+        const incomingThreads = data.threads || this.state.threads;
+        for (const [tid, th] of Object.entries(this.ui.draftThreads)) {
+          if (!incomingThreads[tid] && this.ui.chatDrafts[tid]) incomingThreads[tid] = th;
+        }
         for (const tid of Object.keys(this.ui.chatTyping || {})) {
           if (this.ui.chatTyping[tid] && this.state.threads[tid]) {
             incomingThreads[tid] = this.state.threads[tid];
@@ -830,24 +884,27 @@
           incomingThreads[curRoute.threadId] = this.state.threads[curRoute.threadId];
         }
         for (const tid of Object.keys(this.ui.chatPending || {})) {
-          if ((this.ui.chatPending[tid] || []).length && !incomingThreads[tid] && this.state.threads[tid]) {
-            incomingThreads[tid] = this.state.threads[tid];
+          const queued = this.ui.chatPending[tid] || [];
+          if (queued.length && !incomingThreads[tid]) {
+            const packet = queued[0].packet;
+            if (this.state.threads[tid]) incomingThreads[tid] = this.state.threads[tid];
+            else if (packet) incomingThreads[tid] = {id:tid, title:packet.title, isGroup:packet.isGroup, participants:packet.participants, unread:0, messages:[]};
           }
         }
         this.state.threads = incomingThreads;
-        this.state.diary = data.diary || [];
-        this.state.photos = data.photos || [];
-        this.state.notes = data.notes || {};
-        this.state.bios = data.bios || {};
-        this.state.rooms = data.rooms || [];
-        this.state.timers = data.timers || [];
-        this.state.socialPosts = data.socialPosts || [];
+        for (const k of ['diary','photos','notes','bios','timers','socialPosts']) {
+          if (Object.prototype.hasOwnProperty.call(data,k)) this.state[k] = data[k];
+        }
         this.state.feedTrends = data.feedTrends || this.state.feedTrends;
         this.state.feedNotifications = data.feedNotifications || this.state.feedNotifications;
         this.state.rumors = data.rumors || this.state.rumors;
         this.state.promises = data.promises || this.state.promises;
         this.state.bank = data.bank || this.state.bank;
 
+        if (this.ui.bankIntent && (this.state.bank.transactions || []).some(tx => tx.transferKey === this.ui.bankIntent.transferId)) {
+          this.setBankIntent(null);
+          if (this.ui.phoneOpen && this.currentPhoneRoute().screen === 'bank') this.renderPhone();
+        }
         this.applySettingsToDOM();
         this.renderHud();
 
@@ -874,8 +931,9 @@
               this.showIsland('📩 ' + ev.payload.senderName, { duration: 3400 });
               this.showToast('Новое сообщение · ' + ev.payload.senderName, ev.payload.text);
               if (this.ui.phoneOpen && !isTyping) this.renderPhone();
-            } else if (ev.type === 'autonomous_bubble' && ev.payload && ev.payload.bubble) {
-              const b = ev.payload.bubble;
+            } else if ((ev.type === 'autonomous_bubble' || ev.type === 'lot_bubble') && ev.payload) {
+              const b = ev.payload.bubble || ev.payload;
+              if (!b.simId || !b.text) continue;
               if (this.ui.simMenuTarget || this.ui.sayModal) {
                 if (this.state.settings.topNotifications) this.showToast(b.simName, b.text);
               } else {
@@ -909,7 +967,7 @@
             pa.status = 'failed';
             pa.failedReason = ap.reasonText || 'Действие «Поговорить» отменено.';
             this.renderApproachBanner();
-            try { B.apiPost('/api/lot/approach/clear', { approachId: pa.id }); } catch (e) {}
+            B.apiPost('/api/lot/approach/clear', { approachId: pa.id }).catch(() => {});
           }
         }
 
@@ -927,7 +985,7 @@
             this.hideIsland();
             this.renderIncomingCall();
             this.showToast('Звонок не начался', ac.statusText);
-            try { B.apiPost('/api/call/clear', { callId: pc.id }); } catch (e) {}
+            B.apiPost('/api/call/clear', { callId: pc.id }).catch(() => {});
           } else if (pc.status === 'ended' && ac.status === 'active') {
             if (this.ui.activeCallTimer) { clearInterval(this.ui.activeCallTimer); this.ui.activeCallTimer = null; }
             this.endInputPause();
@@ -936,7 +994,7 @@
             this.hideIsland();
             this.renderIncomingCall();
             this.showToast('Звонок завершён', ac.statusText);
-            try { B.apiPost('/api/call/clear', { callId: pc.id }); } catch (e) {}
+            B.apiPost('/api/call/clear', { callId: pc.id }).catch(() => {});
           }
         }
 
@@ -947,8 +1005,14 @@
         if (this.ui.bubbles.length) {
           this.updateBubblePositions();
         }
+        this.ui.stateVersion = data.stateVersion; this.ui.feedVersion = data.feedVersion;
+        this.ui.lastSnapshotAt = Date.now();
       } catch (e) {
-        // Standalone fallback if HTTP server is not running
+        this.ui.stateVersion = this.ui.feedVersion = null;
+        this.ui.bridgeMode = e.code === 'scene_unavailable' ? 'waiting' : 'offline';
+        this.ui.lastSnapshotAt = 0;
+        this.state.backend = Object.assign({}, this.state.backend, {connected: false, aiReady: false});
+        this.ui.backendUsage = null;
       } finally {
         this.ui._refreshing = false;
       }
@@ -963,7 +1027,15 @@
       if (this.ui.settingsOpen) this.renderSettingsPanel();
       if (this.ui.phoneOpen) this.renderPhone();
       if (this.ui.bubbles.length) this.renderBubbles();
-      try { await B.apiPost('/api/settings', patch); } catch (e) {}
+      try {
+        const res = await B.apiPost('/api/settings', patch);
+        if (!res || !res.ok) throw new Error((res && res.error) || 'Настройки не сохранены.');
+      } catch (e) {
+        if (patch.bankTransfersEnabled !== undefined) this.state.settings.bankTransfersEnabled = false;
+        this.showToast('Настройки', e.message || 'Не удалось сохранить.');
+        await this.refreshState();
+        if (this.ui.settingsOpen) this.renderSettingsPanel();
+      }
     },
 
     openProfileModal(sim, opts) {
@@ -1150,7 +1222,7 @@
       const primaryId = primary.id || '';
       const primaryName = primary.name || primary.firstName || 'Персонаж';
 
-      // Immediately show player's own spoken line in a dedicated bubble above activeSim!
+      // Prepare the player's line; only show it once the bridge confirms the speech. in a dedicated bubble above activeSim!
       const activeSim = (this.state.game && this.state.game.activeSim) || { id: 'active', name: 'Вы' };
       const toneEmotion = { friendly: 'happy', flirty: 'flirty', funny: 'playful', serious: 'focused', conflict: 'angry' }[tone] || 'happy';
       const selfBubble = {
@@ -1162,13 +1234,15 @@
         text: text,
         createdAt: Date.now(),
       };
-      this.upsertSpeechBubble(selfBubble);
       S.msgSend();
 
       try {
-        const res = await B.apiPost('/api/lot/say', { targets, text, topic, tone });
+        const turnId = this.turnId('lot', [targets.map(t => t.id), text, topic, tone]);
+        const res = await B.apiPost('/api/lot/say', { targets, text, topic, tone, turnId });
+        if (res && (res.pending || res.status === 'pending')) throw new Error('Ответ ещё не подтверждён');
+        if (res && (res.ok || terminalAi(res))) this.finishTurn(turnId);
         if (approachId) {
-          try { B.apiPost('/api/lot/approach/clear', { approachId }); } catch (e) {}
+          B.apiPost('/api/lot/approach/clear', { approachId }).catch(() => {});
         }
         if (res && res.ended) {
           this.clearAllBubbles();
@@ -1198,9 +1272,10 @@
           };
           this.renderApproachBanner();
         } else if (res && res.bubbles) {
-          if (primaryId) delete this.ui.sayDrafts[primaryId];
+          if (primaryId) { delete this.ui.sayDrafts[primaryId]; this.persistDrafts(); }
           this.ui.pendingApproach = null;
           this.renderApproachBanner();
+          this.upsertSpeechBubble(selfBubble);
           for (const b of res.bubbles) {
             this.upsertSpeechBubble(b);
           }
@@ -1248,6 +1323,29 @@
       return true;
     },
 
+    watchStream(threadId, turnId) {
+      const current = {turnId, text:''}, scope = this.ui.scope, scene = this.ui.sceneId;
+      this.ui.streamDrafts[threadId] = current;
+      let stopped = false, busy = false;
+      const isCurrent = () => !stopped && this.ui.streamDrafts[threadId] === current && this.ui.scope === scope && this.ui.sceneId === scene;
+      const timer = setInterval(async () => {
+        if (busy || !isCurrent()) return;
+        busy = true;
+        try {
+          const result = await B.apiGet('/api/chat/stream?turnId=' + encodeURIComponent(turnId) + '&expectedSaveSlot=' + encodeURIComponent(scope));
+          // Only validated plain text from the bridge; raw SSE fragments are never inspected.
+          if (isCurrent() && result && result.ok && result.status === 'streaming' && typeof result.text === 'string') {
+            current.text = result.text.slice(0, 1000);
+            this.updateChatMessagesInPlace(threadId);
+          }
+        } catch (_) { /* Missing preview doesn't invalidate the final answer. */ }
+        finally { busy = false; }
+      }, 450);
+      return () => {
+        stopped = true; clearInterval(timer);
+        if (this.ui.streamDrafts[threadId] === current) delete this.ui.streamDrafts[threadId];
+      };
+    },
     async sendChat(threadId, opts) {
       const o = opts || {};
       let th = this.state.threads[threadId];
@@ -1271,7 +1369,12 @@
 
       if (isRetryMsg) {
         pendingItem = pendingList.find(m => m.id === o.retryMsgId);
-        if (!pendingItem) return;
+        if (!pendingItem || pendingItem.status === 'pending') return;
+        // Only a known terminal provider failure permits a new request ID on a user-initiated retry.
+        if (pendingItem.terminal) { pendingItem.requestId = uid(); pendingItem.terminal = false; }
+        if (this.ui.chatDrafts[threadId] === pendingItem.text) {
+          this.ui.chatDrafts[threadId] = ''; if (inp && inp.value === pendingItem.text) inp.value = '';
+        }
         finalMsgText = pendingItem.text;
         inviteCard = pendingItem.inviteCard || null;
         attachment = pendingItem.attachment || null;
@@ -1280,12 +1383,14 @@
       } else {
         const text = (o.text !== undefined ? o.text : (inp ? inp.value : this.ui.chatDrafts[threadId] || '')).trim();
         if (!text && !inviteCard && !attachment) return;
+        const matching = pendingList.find(m => m.status === 'failed' && m.text === text && !inviteCard && !attachment && !m.inviteCard && !m.attachment);
+        if (matching) return this.sendChat(threadId, {retryMsgId: matching.id});
         finalMsgText = text || (inviteCard ? 'Приглашаю тебя на участок!' : 'Отправлено фото');
         // Clear input immediately so user can start writing the NEXT draft while AI responds!
-        this.ui.chatDrafts[threadId] = '';
+        this.ui.chatDrafts[threadId] = ''; this.persistDrafts();
         if (inp) { inp.value = ''; inp.style.height = 'auto'; }
         pendingItem = {
-          id: 'tmp-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+          id: 'tmp-' + uid(),
           senderId: 'active',
           senderName: (this.state.game.activeSim && this.state.game.activeSim.name) || 'Вы',
           text: finalMsgText,
@@ -1310,26 +1415,31 @@
         this.renderPhone();
       }
 
+      if (!pendingItem.packet) pendingItem.packet = JSON.parse(JSON.stringify({
+        threadId, participants: th.participants, title: th.title, isGroup: th.isGroup,
+        text: finalMsgText, inviteCard, attachment, stream: !th.isGroup && this.ui.streamEnabled === true,
+      }));
+      this.persistDrafts();
+      const rememberFailed = (reason, terminal) => {
+        pendingItem.status = 'failed'; pendingItem.errorText = reason; pendingItem.terminal = terminal;
+        if (!this.ui.chatDrafts[threadId] && !inviteCard && !attachment) {
+          this.ui.chatDrafts[threadId] = finalMsgText;
+          const current = document.getElementById('chat-input');
+          if (current && current.getAttribute('data-thread') === threadId && !current.value) current.value = finalMsgText;
+        }
+        this.persistDrafts();
+      };
+      const id = pendingItem.requestId || pendingItem.id;
+      const stopStream = pendingItem.packet.stream && !th.isGroup ? this.watchStream(threadId, id) : () => {};
       try {
-        const res = await B.apiPost('/api/chat/send', {
-          threadId,
-          participants: th.participants,
-          title: th.title,
-          isGroup: th.isGroup,
-          text: finalMsgText,
-          inviteCard,
-          attachment,
-          simulateError: !!o.simulateError,
-        });
+        const res = await B.apiPost('/api/chat/send', Object.assign({}, pendingItem.packet, {turnId:id}));
+        stopStream();
         const stillPending = (this.ui.chatPending[threadId] || []).filter(m => m.id !== pendingItem.id && m.status === 'pending').length;
         this.ui.chatTyping[threadId] = stillPending > 0;
         if (stillPending === 0) this.hideIsland();
 
-        if (!res || !res.ok) {
-          // Keep the failed message in the thread with its own inline "Повторить" button,
-          // and NEVER overwrite whatever next draft the user typed in #chat-input!
-          pendingItem.status = 'failed';
-          pendingItem.errorText = (res && res.error) || 'Ошибка отправки реплики.';
+        if (!res || !res.ok || !res.thread || res.pending || !Array.isArray(res.replies) || !res.replies.some(r => r && typeof r.text === 'string' && r.text.trim())) {
+          rememberFailed((res && res.error) || 'Ответ не подтверждён. Можно проверить тот же запрос.', terminalAi(res));
           if (!this.updateChatMessagesInPlace(threadId)) {
             this.renderPhone();
           }
@@ -1337,6 +1447,7 @@
         }
         S.msgRecv();
         this.ui.chatPending[threadId] = (this.ui.chatPending[threadId] || []).filter(m => m.id !== pendingItem.id);
+        this.persistDrafts();
         this.state.threads[threadId] = res.thread;
         if (res.replies && res.replies[0] && res.replies[0].newFact) {
           this.showToast('🧠 Запомнил факт', res.replies[0].newFact);
@@ -1347,8 +1458,8 @@
         }
         this.refreshState();
       } catch (e) {
-        pendingItem.status = 'failed';
-        pendingItem.errorText = 'Нет связи с локальным мостом.';
+        stopStream();
+        rememberFailed(e.message || 'Нет связи с игрой. Ответ не подтверждён.', false);
         const stillPending = (this.ui.chatPending[threadId] || []).filter(m => m.status === 'pending').length;
         this.ui.chatTyping[threadId] = stillPending > 0;
         if (stillPending === 0) this.hideIsland();
@@ -1359,7 +1470,8 @@
     },
 
     triggerIncomingCall(caller) {
-      const c = caller || (this.state.game.contacts && this.state.game.contacts[0]) || { id: 'demo_elena', name: 'Елена Соколова', accent: '#ec6b8a' };
+      const c = caller || (this.state.game.contacts && this.state.game.contacts[0]);
+      if (!c) { this.showToast('Звонок', 'В телефонной книге пока нет контактов.'); return; }
       if (!this.ui.phoneOpen) {
         this.ui.phoneOpen = true;
         document.getElementById('phone-anchor').classList.remove('closed');
@@ -1380,8 +1492,8 @@
       ac.sec = 0;
       ac.timerStr = '00:00';
       const caller = ac.caller;
-      const greeting = ac.greeting || Ru.callGreeting(caller, this.state.game && this.state.game.activeSim);
-      if (!ac.lines || !ac.lines.length) {
+      const greeting = String(ac.greeting || '').trim();
+      if (greeting && (!ac.lines || !ac.lines.length)) {
         ac.lines = [{ who: caller ? caller.name : 'Сим', text: greeting }];
       }
       if (this.ui.activeCallTimer) clearInterval(this.ui.activeCallTimer);
@@ -1411,7 +1523,7 @@
         this.hideIsland();
         this.ui.incomingCall = null;
         this.renderIncomingCall();
-        try { B.apiPost('/api/call/decline', {}); } catch (e) {}
+        B.apiPost('/api/call/decline', {}).catch(() => {});
         return;
       }
       if (this.ui.phoneSheet) { this.ui.phoneSheet = null; this.renderPhoneSheet(); return; }
@@ -1444,6 +1556,7 @@
     const act = btn.getAttribute('data-act');
     e.stopPropagation();
 
+    try {
     switch (act) {
       case 'unlock-phone':
         app.ui.phoneStack = [{ screen: 'home' }];
@@ -1549,7 +1662,7 @@
         if (route.threadId) {
           const inp = document.getElementById('chat-input');
           const cur = (inp ? inp.value : app.ui.chatDrafts[route.threadId] || '') + btn.getAttribute('data-val');
-          app.ui.chatDrafts[route.threadId] = cur;
+          app.ui.chatDrafts[route.threadId] = cur; app.persistDrafts();
           if (inp) inp.value = cur;
         }
         app.ui.phoneSheet = null;
@@ -1566,21 +1679,9 @@
         }
         break;
       }
-      case 'send-demo-gift': {
-        const route = app.currentPhoneRoute();
-        app.ui.phoneSheet = null;
-        if (route.threadId) {
-          app.sendChat(route.threadId, { text: '🎁 Подарок (Демо): ' + btn.getAttribute('data-val') });
-        }
-        break;
-      }
       // Camera & Photos
       case 'cam-toggle-grid':
         app.ui.cameraGrid = !app.ui.cameraGrid;
-        app.renderPhone();
-        break;
-      case 'cam-cycle-timer':
-        app.ui.cameraTimer = app.ui.cameraTimer === 0 ? 3 : (app.ui.cameraTimer === 3 ? 10 : 0);
         app.renderPhone();
         break;
       case 'cam-cycle-timer': {
@@ -1623,6 +1724,7 @@
         break;
       case 'cam-shutter': {
         if (app.ui.cameraCapturing) break;
+        const captureScope = app.ui.scope, captureActor = String((app.state.game.activeSim || {}).id || ''), captureScene = app.ui.sceneId;
         app.ui.cameraCapturing = true;
         const timerSec = app.ui.cameraTimer || 0;
         if (timerSec > 0) {
@@ -1652,18 +1754,21 @@
           S.shutter();
           app.ui.cameraFlash = true;
           app.renderCameraViewfinder();
-          const fname = 'shot_' + Date.now() + '.jpg';
+          const fname = 'cap_' + uid() + '.jpg';
           const captured = await B.requestCapture(fname, cropRect);
+          if (!captured) throw new Error('Игра не вернула кадр. Фото не сохранено.');
           const res = await B.apiPost('/api/photos/capture', {
+            expectedSaveSlot: captureScope, expectedActorId: captureActor, expectedSceneId: captureScene,
             mode: app.ui.cameraMode,
             imageFile: captured,
             participants,
           });
-          if (res && res.photo) {
+          if (res && res.ok && res.photo) {
             app.state.photos.unshift(res.photo);
             app.showIsland('📸 Кадр сохранён в галерею', { duration: 2200 });
             app.showToast('Камера SimPulse', 'Кадр сохранён в галерею: ' + res.photo.title);
-          }
+          } else throw new Error((res && res.error) || 'Снимок не сохранён.');
+        } catch (err) { app.showToast('Камера SimPulse', err.message || 'Снимок не сохранён.');
         } finally {
           app.ui.cameraCapturing = false;
           setTimeout(() => {
@@ -1694,11 +1799,15 @@
           }
           app.renderPhone();
         } else if (op === 'feed' && photo) {
-          await B.apiPost('/api/social/post', { text: photo.title + ' — ' + (photo.caption || 'Новый кадр! #SimPulse'), imageUrl: photo.imageUrl || null });
+          const turnId = app.turnId('photo-feed', [pid]);
+          const posted = await B.apiPost('/api/social/post', {turnId, text: photo.title + ' — ' + (photo.caption || 'Новый кадр! #SimPulse'), imageUrl: photo.imageUrl || null});
+          if (terminalAi(posted)) app.finishTurn(turnId);
+          if (!posted || !posted.ok || posted.pending) throw new Error('Публикация ещё не подтверждена.');
+          app.finishTurn(turnId);
           await app.refreshState();
           app.showToast('Городская лента', 'Снимок опубликован в ленту!');
         } else {
-          app.showToast('Фото', 'Действие «' + btn.textContent + '» выполнено.');
+          app.showToast('Фото', 'Действие недоступно.');
         }
         break;
       }
@@ -1717,8 +1826,12 @@
         const ta = document.getElementById('feed-post-text');
         const txt = (ta ? ta.value : '').trim();
         if (!txt) break;
-        await B.apiPost('/api/social/post', { text: txt });
-        app.ui.feedDraft = '';
+        const turnId = app.turnId('feed', [txt]);
+        const posted = await B.apiPost('/api/social/post', {text: txt, turnId});
+        if (terminalAi(posted)) app.finishTurn(turnId);
+        if (!posted || !posted.ok || posted.pending) throw new Error((posted && posted.error) || 'Публикация ещё не подтверждена.');
+        app.finishTurn(turnId);
+        app.ui.feedDraft = ''; app.persistDrafts();
         app.ui.feedSub = 'list';
         await app.refreshState();
         app.renderPhone();
@@ -1796,6 +1909,17 @@
         }
         break;
       }
+      case 'bridge-diagnostics': {
+        app.ui.diagnosticText = 'Проверяем мост игры…'; app.renderSettingsPanel();
+        try {
+          const info = await B.apiGet('/api/health');
+          if (!info || !info.ok) throw new Error();
+          const last = (info.recentDiagnostics || []).slice(-1)[0] || {};
+          app.ui.diagnosticText = 'Мост отвечает. Взаимодействия: ' + (info.interactionInjected ? 'подключены' : 'не подтверждены') + '. ' +
+            (last.code || last.status ? 'Последний статус: ' + String(last.code || last.status).slice(0,120) : '');
+        } catch (_) { app.ui.diagnosticText = 'Мост не ответил. Обычное меню игры должно оставаться доступным.'; }
+        app.renderSettingsPanel(); break;
+      }
       case 'backend-save': {
         const urlEl = document.getElementById('bk-url');
         const provEl = document.getElementById('bk-provider');
@@ -1809,10 +1933,11 @@
           provider: provEl ? provEl.value : 'openrouter',
           baseUrl: baseEl ? baseEl.value.trim() : '',
           model: modEl ? modEl.value.trim() : '',
-          apiKey: (keyEl && keyEl.value.trim()) ? keyEl.value.trim() : '__KEEP__',
+          apiKey: '',
           stylePreset: stPres ? stPres.value : 'realism',
           stylePrompt: stProm ? stProm.value.trim() : undefined,
         };
+        payload.apiKey = Session.keyForConfig(app.ui.backendConfig, payload, keyEl && keyEl.value.trim(), app.state.settings.backendUrl);
         const res = await B.apiPost('/api/backend/config', payload);
         if (res && res.ok) {
           app.ui.backendConfig = res.config;
@@ -1840,14 +1965,26 @@
         app.ui.simMenuPreview = { title: 'Мысли · ' + target.name, desc: 'Считываем мысли персонажа…' };
         app.renderSimMenu();
         const res = await B.apiPost('/api/ai/thoughts', { targetSim: target });
-        const th = (res && res.thoughts) || {};
+        if (!res || !res.ok || !res.thoughts || !res.thoughts.innerThought) {
+          app.ui.simMenuPreview = {title:'Мысли · ' + target.name, desc:(res && res.error) || 'Ответ модели недоступен.'};
+          app.renderSimMenu(); break;
+        }
+        const th = res.thoughts;
         app.ui.simMenuPreview = {
-          title: 'Мысли · ' + target.name + (th.mode === 'ai' ? ' (AI)' : ''),
+          title: 'Мысли · ' + target.name,
           desc: (th.innerThought || '') + (th.topics && th.topics.length ? '\nТемы: ' + th.topics.join(', ') : ''),
         };
         app.renderSimMenu();
         break;
       }
+      case 'stream-toggle':
+        app.ui.streamEnabled = !app.ui.streamEnabled;
+        app.persistDrafts();
+        app.renderPhone();
+        break;
+      case 'first-connection':
+        document.getElementById('hud-settings-btn').click();
+        break;
       case 'bank-open-for-sim': {
         const sid = btn.getAttribute('data-sim') || '';
         app.ui.bankRecipientId = sid;
@@ -1857,59 +1994,70 @@
       }
       case 'bank-tab': app.ui.bankTab = btn.getAttribute('data-val'); app.renderPhone(); break;
       case 'bank-filter': app.ui.bankFilter = btn.getAttribute('data-val'); app.renderPhone(); break;
-      case 'bank-send': {
-        if (app.ui.bankTransferBusy) break;
-        const rec = document.getElementById('bank-recipient');
-        const amtEl = document.getElementById('bank-amount');
-        const rawVal = rec ? rec.value : '';
-        const parts = rawVal.split('|');
-        const simId = parts.length > 1 ? parts[0] : '';
-        const person = parts.length > 1 ? parts[1] : rawVal;
-        const amount = parseInt(amtEl ? amtEl.value : '0', 10);
-        const liveFunds = Number((app.state.game.activeSim && app.state.game.activeSim.funds) || 0);
-        if (!simId) {
-          app.showToast('СимБанк · Ошибка', 'Выберите знакомого сима для перевода.');
-          break;
-        }
-        if (!Number.isFinite(amount) || amount < 1) {
-          app.showToast('СимБанк · Ошибка', 'Введите корректную сумму больше §0.');
-          break;
-        }
-        if (amount > liveFunds) {
-          app.showToast('СимБанк · Недостаточно средств', `В бюджете семьи сейчас §${liveFunds.toLocaleString('ru-RU')}.`);
-          break;
-        }
-        app.ui.bankAmountDraft = String(amount);
-        app.ui.bankTransferBusy = true;
-        app.renderPhone();
-        const transferId = 'tr_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-        try {
-          const res = await B.apiPost('/api/bank/transfer', { simId, person, amount, transferId });
-          if (!res || !res.ok) {
-            app.showToast('СимБанк · Ошибка', (res && res.error) || 'Не удалось выполнить перевод.');
+      case 'bank-send':
+      case 'bank-retry-same':
+      case 'bank-reconcile': {
+        if (app.ui.bankTransferBusy || !app.ui.scope || !['live','preview'].includes(app.ui.bridgeMode)) break;
+        let intent = app.ui.bankIntent;
+        if (act === 'bank-send') {
+          if (intent || app.state.settings.bankTransfersEnabled !== true) break;
+          const rec = document.getElementById('bank-recipient'), amt = document.getElementById('bank-amount');
+          const simId = rec && rec.value, amount = Number(amt && amt.value);
+          const target = (app.state.game.contacts || []).find(c => String(c.id) === simId && c.isAcquaintance);
+          const funds = Number((app.state.game.activeSim || {}).funds);
+          if (!target || !Number.isSafeInteger(amount) || amount <= 0 || !Number.isFinite(funds) || amount > funds) {
+            app.showToast('СимБанк', 'Проверь получателя, сумму и доступный бюджет семьи.');
             break;
           }
-          if (typeof res.funds === 'number' && app.state.game.activeSim) {
-            app.state.game.activeSim.funds = res.funds;
+          intent = {transferId: 'tr_' + uid(), simId, person: target.name, amount, actor: String(app.state.game.activeSim.id), scene: app.ui.sceneId};
+          if (!app.setBankIntent(intent)) {
+            app.showToast('СимБанк', 'Не удалось сохранить номер операции. Деньги не отправлены.');
+            break;
           }
+        }
+        if (!intent || (intent.review && act !== 'bank-reconcile') || intent.actor !== String((app.state.game.activeSim || {}).id)) break;
+        if (act === 'bank-retry-same' && !intent.notFound) break;
+        app.ui.bankTransferBusy = true;
+        app.renderPhone();
+        try {
+          if (act === 'bank-reconcile') {
+            const result = await B.apiGet('/api/bank/status?transferId=' + encodeURIComponent(intent.transferId) + '&expectedSaveSlot=' + encodeURIComponent(app.ui.scope));
+            if (!result || !result.ok || result.transferId !== intent.transferId) throw new Error('Нет подтверждения операции.');
+            if (['confirmed', 'rolled_back', 'rejected'].includes(result.status)) {
+              app.setBankIntent(null);
+              app.showToast('СимБанк', result.status === 'confirmed' ? 'Перевод подтверждён журналом.' : 'Перевод отклонён или средства возвращены.');
+              await app.refreshState();
+            } else {
+              app.setBankIntent(Object.assign({}, intent, {review: result.status === 'held', notFound: result.status === 'not_found'}));
+              app.showToast('СимБанк', result.status === 'held' ? 'Нужна ручная сверка бюджетов; повтор заблокирован.' :
+                result.status === 'not_found' ? 'Операции в журнале нет. При необходимости повтори с тем же номером.' : 'Перевод ещё обрабатывается.');
+            }
+            break;
+          }
+          if (act === 'bank-retry-same' && !app.setBankIntent(Object.assign({}, intent, {notFound: false}))) throw new Error('Нет доступа к хранилищу.');
+          const res = await B.apiPost('/api/bank/transfer', {
+            transferId: intent.transferId, simId: intent.simId, person: intent.person, amount: intent.amount,
+            expectedActorId: intent.actor, expectedSceneId: act === 'bank-send' ? intent.scene : app.ui.sceneId
+          });
+          const status = Session.ledgerState(res);
+          if (status === 'done') {
+            app.setBankIntent(null);
+            app.ui.bankTab = 'summary';
+            app.showToast('СимБанк', 'Перевод подтверждён: §' + intent.amount + ' → ' + intent.person);
+          } else if (status === 'rejected') {
+            app.setBankIntent(null);
+            app.showToast('СимБанк', res.error || 'Перевод отклонён.');
+          } else if (status === 'review') {
+            app.setBankIntent(Object.assign({}, intent, {review: true}));
+            app.showToast('СимБанк', 'Бюджет требует ручной сверки. Новый перевод заблокирован.');
+          } else app.showToast('СимБанк', 'Перевод ожидает подтверждения. Не отправляй деньги заново.');
           await app.refreshState();
-          app.ui.bankTab = 'summary';
-          const reactSuffix = res.reaction ? ` · «${res.reaction}»` : '';
-          app.showToast('СимБанк · Перевод выполнен', `§${amount.toLocaleString('ru-RU')} → ${res.recipientName || person}${reactSuffix}`);
         } catch (err) {
-          app.showToast('СимБанк · Ошибка', 'Сбой связи при переводе. Списание не подтверждено.');
+          app.showToast('СимБанк', 'Ответ не получен. Номер операции сохранён для сверки.');
         } finally {
           app.ui.bankTransferBusy = false;
           app.renderPhone();
         }
-        break;
-      }
-      case 'room-create': {
-        const n = document.getElementById('room-name-input');
-        const t = document.getElementById('room-topic-input');
-        await B.apiPost('/api/rooms/create', { name: n ? n.value : '', topic: t ? t.value : '' });
-        await app.refreshState();
-        app.renderPhone();
         break;
       }
       case 'timer-create': {
@@ -1982,28 +2130,6 @@
         app.togglePhone(false);
         await B.apiPost('/api/game/native_phone', {});
         app.showToast('Обычный телефон', 'Нажмите на телефон в HUD в течение 12 сек — откроется штатный телефон игры.');
-        break;
-      }
-      case 'room-open': {
-        const rid = btn.getAttribute('data-id');
-        app.ui.activeRoomId = rid;
-        await B.apiPost('/api/rooms/join', { roomId: rid });
-        await app.refreshState();
-        app.renderPhone();
-        break;
-      }
-      case 'room-leave':
-        app.ui.activeRoomId = null;
-        app.renderPhone();
-        break;
-      case 'room-send': {
-        const rid = btn.getAttribute('data-id');
-        const inp = document.getElementById('room-msg-input');
-        const txt = (inp ? inp.value : '').trim();
-        if (!txt) break;
-        await B.apiPost('/api/rooms/message', { roomId: rid, text: txt });
-        await app.refreshState();
-        app.renderPhone();
         break;
       }
       case 'set-setting-num': {
@@ -2080,22 +2206,25 @@
         if (!txt) break;
         // Immediately resume game speed on send (even while AI prepares reply!)
         app.endInputPause();
-        const caller = app.ui.activeCall.caller;
-        app.ui.activeCall.lines.push({ who: app.state.game.activeSim.firstName || 'Вы', text: txt });
-        app.renderIncomingCall();
-        const res = await B.apiPost('/api/chat/send', {
-          threadId: 'dm_' + caller.id,
-          participants: [caller],
-          title: caller.name,
-          isGroup: false,
-          text: txt,
-        });
-        if (app.ui.activeCall && res && res.replies && res.replies[0]) {
+        const call = app.ui.activeCall, caller = call.caller;
+        if (call.sending) break;
+        call.sending = true;
+        const turnId = app.turnId('call', [call.callId, caller.id, txt]);
+        try {
+          const res = await B.apiPost('/api/chat/send', {
+            threadId: 'dm_' + caller.id, turnId, participants: [caller], title: caller.name, isGroup:false, text:txt
+          });
+          if (terminalAi(res)) app.finishTurn(turnId);
+          if (!res || !res.ok || !res.replies || !res.replies[0] || !String(res.replies[0].text || '').trim()) {
+            throw new Error((res && res.error) || 'Ответ не подтверждён. Текст сохранён.');
+          }
+          app.finishTurn(turnId);
+          if (app.ui.activeCall !== call) break;
           const replyText = res.replies[0].text;
-          app.ui.activeCall.lines.push({ who: caller.name, text: replyText });
+          call.lines.push({who: app.state.game.activeSim.firstName || 'Вы', text:txt}, {who:caller.name, text:replyText});
           if (app.state.settings.voiceEnabled) app.speakText(replyText, app.state.settings.selectedVoice);
           app.renderIncomingCall();
-        }
+        } finally { call.sending = false; }
         break;
       }
       case 'call-hangup': {
@@ -2118,11 +2247,26 @@
         break;
       }
       case 'clear-history':
-        await B.apiPost('/api/history/clear', {});
-        await app.refreshState();
-        app.showToast('История очищена', 'Локальные переписки сброшены.');
-        if (app.ui.phoneOpen) app.renderPhone();
+      case 'clear-history-cancel':
+        app.ui.clearHistoryArmed = act === 'clear-history';
+        app.renderSettingsPanel();
         break;
+      case 'clear-history-confirm': {
+        if (!app.ui.clearHistoryArmed || app.ui.clearHistoryBusy || !app.ui.scope) break;
+        app.ui.clearHistoryArmed = false;
+        app.ui.clearHistoryBusy = true;
+        app.renderSettingsPanel();
+        try {
+          const result = await B.apiPost('/api/history/clear', {confirmed: true});
+          if (!result || !result.ok) throw new Error('История не очищена');
+          app.state.threads = {};
+          app.ui.chatPending = {}; app.ui.chatTyping = {};
+          await app.refreshState();
+          app.showToast('История очищена', 'Переписки и дневник этого сохранения удалены.');
+          if (app.ui.phoneOpen) app.renderPhone();
+        } finally { app.ui.clearHistoryBusy = false; app.renderSettingsPanel(); }
+        break;
+      }
       case 'demo-open-sim-menu': {
         const first = (app.state.game.contacts || [])[0];
         if (first) {
@@ -2281,8 +2425,9 @@
           app.ui.profileModal.storyData = { title: 'Создаём сюжетный момент…', proposal: 'Подбираем сцену на основе характера, отношений и контекста…', choices: [] };
           app.renderProfileModal();
           const stRes = await B.apiPost('/api/ai/story', { targetSim: app.ui.profileModal.sim });
-          if (app.ui.profileModal && stRes && stRes.moment) {
-            app.ui.profileModal.storyData = stRes.moment;
+          if (app.ui.profileModal) {
+            app.ui.profileModal.storyData = stRes && stRes.ok && stRes.moment ? stRes.moment :
+              {title:'Сцена не создана', proposal:(stRes && stRes.error) || 'Ответ модели недоступен.', choices:[]};
             app.renderProfileModal();
           }
         }
@@ -2447,6 +2592,7 @@
         break;
       }
     }
+    } catch (err) { app.showToast('Не удалось выполнить действие', err.message || 'Нет ответа от моста игры.'); }
   });
 
   // Live input handlers (auto-growing chat input, counters, search)
@@ -2454,9 +2600,10 @@
     const el = e.target;
     if (el.id === 'chat-input') {
       const tid = el.getAttribute('data-thread');
-      if (tid) app.ui.chatDrafts[tid] = el.value;
+      if (tid) { app.ui.chatDrafts[tid] = el.value; app.persistDrafts(); }
       el.style.height = 'auto';
       el.style.height = Math.min(78, el.scrollHeight) + 'px';
+    } else if (el.id === 'feed-post-text') { app.ui.feedDraft = el.value; app.persistDrafts();
     } else if (el.id === 'contact-search-input') {
       app.ui.contactSearch = el.value;
       app.renderPhone();
@@ -2465,7 +2612,10 @@
     } else if (el.id === 'group-title-input') {
       app.ui.groupTitle = el.value;
     } else if (el.id === 'say-textarea') {
-      if (app.ui.sayModal) app.ui.sayModal.text = el.value;
+      if (app.ui.sayModal) {
+        const m = app.ui.sayModal, target = m.targets && m.targets[0]; m.text = el.value;
+        if (target) { app.ui.sayDrafts[target.id] = {text: el.value, tone: m.tone, topic: m.topic}; app.persistDrafts(); }
+      }
       const c = document.getElementById('say-counter');
       if (c) c.textContent = el.value.length + ' / 400';
     } else if (el.id === 'world-note-textarea') {
@@ -2488,6 +2638,8 @@
       };
       const p = presets[e.target.value];
       if (p) {
+        const key = document.getElementById('bk-api-key');
+        if (key) { key.value = ''; key.placeholder = 'Для нового провайдера введите отдельный ключ'; }
         const b = document.getElementById('bk-base-url');
         const m = document.getElementById('bk-model');
         if (b) b.value = p.baseUrl;
@@ -2499,7 +2651,7 @@
   // Pause-while-typing for all dialogue inputs (say-textarea, chat-input, call-reply-input, etc.)
   const DIALOGUE_INPUT_IDS = new Set([
     'say-textarea', 'chat-input', 'call-reply-input',
-    'feed-post-text', 'feed-comment-input', 'room-msg-input'
+    'feed-post-text', 'feed-comment-input'
   ]);
   document.addEventListener('focusin', (e) => {
     const el = e.target;
@@ -2552,12 +2704,15 @@
     });
   }
   document.getElementById('hud-settings-btn').addEventListener('click', async () => {
+    app.ui.clearHistoryArmed = false;
     app.ui.settingsOpen = !app.ui.settingsOpen;
     if (app.ui.settingsOpen && app.ui.simMenuTarget) {
       app.closeSimMenu(false);
     }
     app.renderSettingsPanel();
     if (app.ui.settingsOpen) {
+      app.ui.backendUsage = null; app.ui.backendConfig = null; app.ui.diagnosticText = ''; app.ui.backendTestMsg = '';
+      app.renderSettingsPanel();
       try {
         const cfgRes = await B.apiGet('/api/backend/config');
         if (cfgRes && cfgRes.ok) {
@@ -2609,27 +2764,24 @@
   app.updateViewportScale();
   app.refreshState();
   setInterval(() => app.refreshState(), 600);
+  let heartbeatPending = false;
+  setInterval(async () => {
+    if (!B.hasHost || heartbeatPending || !app.ui.lastSnapshotAt || Date.now() - app.ui.lastSnapshotAt > 4000) return;
+    heartbeatPending = true;
+    try { await B.apiPost('/api/overlay/heartbeat', {}); } catch (_) { /* Game retains native input when lease expires. */ }
+    finally { heartbeatPending = false; }
+  }, 2000);
   setInterval(() => app.refreshAnchors(), 120);
   setInterval(() => {
     B.syncHitRects();
   }, 1500);
   setInterval(() => {
-    let changed = false;
-    for (const t of (app.state.timers || [])) {
-      if (t.active && t.remainingSec > 0) {
-        t.remainingSec -= 1;
-        changed = true;
-        if (t.remainingSec === 0) {
-          t.active = false;
-          S.msgRecv();
-          app.showIsland('⏱ ' + t.title, { duration: 4000 });
-          app.showToast('Таймер завершён', t.notifyText || t.title);
-        }
-      }
-    }
-    const activeTag = (document.activeElement && document.activeElement.tagName) || '';
-    if (changed && app.ui.phoneOpen && app.currentPhoneRoute().screen === 'timers' && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
-      app.renderPhone();
+    if (!app.ui.phoneOpen || app.currentPhoneRoute().screen !== 'timers') return;
+    const timers = new Map((app.state.timers || []).map(t => [String(t.id), t]));
+    for (const label of document.querySelectorAll('[data-timer-countdown]')) {
+      const t = timers.get(label.getAttribute('data-timer-countdown')); if (!t) continue;
+      const sec = Session.remaining(t);
+      label.textContent = t.active ? String(Math.floor(sec/60)).padStart(2,'0') + ':' + String(sec%60).padStart(2,'0') : 'Завершён';
     }
   }, 1000);
 

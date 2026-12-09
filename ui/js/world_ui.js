@@ -26,7 +26,6 @@ window.SimPulseWorldUI = (function () {
             <button class="icon-btn" data-act="sim-menu-close">${I.NAV.close}</button>
           </div>
           <div class="card" style="font-size:12px;line-height:1.45;color:var(--text-dim);margin-bottom:10px;">
-            <span class="demo-pill" style="margin-bottom:6px;">Демо · Будущий этап</span>
             <div>${esc(preview.desc)}</div>
           </div>
           <button class="btn btn-primary" style="width:100%;" data-act="sim-menu-preview-back">Вернуться к меню</button>
@@ -43,7 +42,7 @@ window.SimPulseWorldUI = (function () {
         <div class="sim-radial-hub hit-target">
           <div class="avatar" style="width:48px;height:48px;">${I.avatarSvg(sim.name, sim.accent, sim.id)}</div>
           <div class="sim-radial-name">${esc(sim.firstName || sim.name)}</div>
-          ${subMeta ? `<div style="font-size:9px;color:rgba(190,220,255,0.8);line-height:1;">${esc(subMeta)}</div>` : ''}
+          ${subMeta ? `<div style="font-size:var(--text-caption);color:rgba(190,220,255,0.8);line-height:1;">${esc(subMeta)}</div>` : ''}
           <button class="sim-radial-close hit-target" data-act="sim-menu-close" title="Закрыть">✕</button>
         </div>
         <button class="sim-petal primary hit-target" style="left:50%;top:11%;" data-act="sim-act-say">💬 Поговорить</button>
@@ -116,7 +115,7 @@ window.SimPulseWorldUI = (function () {
           <div class="avatar sm">${I.avatarSvg(primary.name, primary.accent, primary.id)}</div>
           <div style="min-width:0;">
             <div style="font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Поговорить: ${esc(names)}</div>
-            <div style="font-size:10.5px;color:var(--text-dim);">${esc(subHint)}</div>
+            <div style="font-size:var(--text-caption);color:var(--text-dim);">${esc(subHint)}</div>
           </div>
         </div>
         <button class="icon-btn" data-act="say-cancel">${I.NAV.close}</button>
@@ -266,7 +265,6 @@ window.SimPulseWorldUI = (function () {
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
           <button class="btn btn-sm" data-act="profile-sub-back">← Назад</button>
           <b>Сюжетный момент</b>
-          <span class="${st.mode === 'ai' ? 'live-pill' : 'demo-pill'}">${st.mode === 'ai' ? '✦ AI-сцена' : 'Локальный режим'}</span>
           <button class="btn btn-sm" style="margin-left:auto;" data-act="profile-regen-story">↻ Новая</button>
         </div>
         <div class="card" style="padding:14px;line-height:1.5;">
@@ -347,7 +345,7 @@ window.SimPulseWorldUI = (function () {
             </div>`).join('')}
           <div class="card">
             <div style="font-weight:700;margin-bottom:3px;">${isActiveProfile ? '📅 Обещания и планы' : `📅 Обещания и планы · ${esc(sim.firstName || sim.name)}`}</div>
-            <div style="font-size:10.5px;color:var(--text-dim);margin-bottom:8px;">Визиты и игровые действия подтверждаются игрой автоматически. Остальные планы можно отметить вручную.</div>
+            <div style="font-size:var(--text-caption);color:var(--text-dim);margin-bottom:8px;">Визиты и игровые действия подтверждаются игрой автоматически. Остальные планы можно отметить вручную.</div>
             ${visiblePromises.length ? `
               <div style="display:flex;flex-direction:column;gap:8px;">
                 ${visiblePromises.map(pr => {
@@ -361,10 +359,10 @@ window.SimPulseWorldUI = (function () {
                         <div style="font-weight:600;color:#fff;flex:1;">${esc(pr.title)}</div>
                         ${statusBadge(pr)}
                       </div>
-                      <div style="font-size:10.5px;color:var(--text-dim);">
+                      <div style="font-size:var(--text-caption);color:var(--text-dim);">
                         Участники: ${esc(participantsLbl)}${whenLbl ? ` · Договорились: ${esc(whenLbl)}` : ''}
                       </div>
-                      ${pr.statusDetail ? `<div style="font-size:10.5px;color:rgba(190,220,255,0.8);">${esc(pr.statusDetail)}</div>` : ''}
+                      ${pr.statusDetail ? `<div style="font-size:var(--text-caption);color:rgba(190,220,255,0.8);">${esc(pr.statusDetail)}</div>` : ''}
                       ${isOpen ? `
                         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">
                           ${!isAutoVisit ? `<button class="btn btn-sm btn-primary" data-act="promise-status" data-id="${esc(pr.id)}" data-sim="${esc(pr.simId)}" data-val="kept">Отметить выполненным</button>` : ''}
@@ -472,11 +470,11 @@ window.SimPulseWorldUI = (function () {
               </div>
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
                 <div class="card">
-                  <div style="font-size:10.5px;color:var(--text-dim);">Дружба</div>
+                  <div style="font-size:var(--text-caption);color:var(--text-dim);">Дружба</div>
                   <div style="font-weight:700;color:${(pairSim.friendship || 0) < 0 ? '#ff7b8a' : '#3ddc97'};">${frDisplay}</div>
                 </div>
                 <div class="card">
-                  <div style="font-size:10.5px;color:var(--text-dim);">Романтика</div>
+                  <div style="font-size:var(--text-caption);color:var(--text-dim);">Романтика</div>
                   <div style="font-weight:700;color:#f472b6;">${romDisplay}</div>
                 </div>
               </div>
@@ -541,9 +539,9 @@ window.SimPulseWorldUI = (function () {
                 <div style="display:flex;align-items:center;gap:6px;">
                   <span class="${e.source === 'phone' ? 'live-pill' : 'demo-pill'}">${e.source === 'phone' ? 'Телефон' : 'На участке'}</span>
                   <b style="font-size:12px;">${esc((e.simNames || []).join(', '))}</b>
-                  ${e.isDemo ? '<span style="font-size:9.5px;color:var(--text-faint);">(Демо)</span>' : ''}
+                  ${e.isDemo ? '<span style="font-size:var(--text-caption);color:var(--text-faint);">(Демо)</span>' : ''}
                 </div>
-                <span style="font-size:10.5px;color:var(--text-dim);">${esc(e.gameTime)}</span>
+                <span style="font-size:var(--text-caption);color:var(--text-dim);">${esc(e.gameTime)}</span>
               </div>
               <div style="font-size:12px;color:#fff;margin-bottom:3px;">${esc(e.text)}</div>
               ${e.replyText ? `<div style="font-size:11px;color:var(--text-dim);">↳ ${esc(e.replyText)}</div>` : ''}
@@ -683,7 +681,7 @@ window.SimPulseWorldUI = (function () {
       <div style="padding:14px 16px;border-bottom:1px solid rgba(255,255,255,0.1);display:flex;align-items:center;justify-content:space-between;background:rgba(18,26,48,0.92);flex-shrink:0;">
         <div>
           <div style="font-size:15px;font-weight:700;">Настройки SimPulse</div>
-          <div style="font-size:11px;color:var(--text-dim);">Локальный прототип · Версия 1.0</div>
+          <div style="font-size:11px;color:var(--text-dim);">${({live:'Игра подключена',waiting:'Ожидание семьи',loading:'Подключение к игре…',offline:'Нет связи с игрой',preview:'Предпросмотр · демоданные'})[app.ui.bridgeMode] || 'Ожидание игры'}</div>
         </div>
         <div style="display:flex;gap:6px;">
           <button class="btn btn-sm btn-primary" data-act="open-profile-active">🧠 Профиль сима</button>
@@ -694,12 +692,12 @@ window.SimPulseWorldUI = (function () {
         <!-- Круговое меню и управление -->
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <b>Круговое меню и управление</b><span class="live-pill">● Работает</span>
+            <b>Круговое меню и управление</b>
           </div>
           <div class="toggle-row">
             <div>
               <div>Штатное круговое меню сима</div>
-              <div style="font-size:10.5px;color:var(--text-dim);">Вкл — обычный клик открывает меню The Sims 4; Выкл — меню SimPulse</div>
+              <div style="font-size:var(--text-caption);color:var(--text-dim);">Вкл — обычный клик открывает меню The Sims 4; Выкл — меню SimPulse</div>
             </div>
             <button class="switch ${s.useNativeSimMenu ? 'on' : ''}" id="toggle-native-sim-menu" data-act="toggle-setting" data-key="useNativeSimMenu"></button>
           </div>
@@ -708,7 +706,7 @@ window.SimPulseWorldUI = (function () {
         <!-- Облачка (ALL LIVE controls!) -->
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <b>Облачка реплик</b><span class="live-pill">● Работает</span>
+            <b>Облачка реплик</b>
           </div>
           <div style="font-size:11px;color:var(--text-dim);margin-bottom:5px;">Размер облачка:</div>
           <div style="display:flex;gap:6px;margin-bottom:8px;">
@@ -722,16 +720,17 @@ window.SimPulseWorldUI = (function () {
           <div style="display:flex;gap:6px;margin-bottom:6px;">
             ${[{v:0.7,l:'Плавно'},{v:1,l:'Обычно'},{v:1.6,l:'Быстро'}].map(sp => `<button class="btn btn-sm ${Number(s.textSpeed||1)===sp.v?'btn-primary':''}" style="flex:1;" data-act="set-setting-num" data-key="textSpeed" data-val="${sp.v}">${sp.l}</button>`).join('')}
           </div>
+          <div class="toggle-row"><div>Переводы СимБанка<div style="font-size:var(--text-caption);color:var(--text-dim);">Меняют настоящий бюджет семей в текущем сохранении. По умолчанию выключены.</div></div><button class="switch ${s.bankTransfersEnabled === true?'on':''}" data-act="toggle-setting" data-key="bankTransfersEnabled" aria-label="Разрешить реальные переводы"></button></div>
           <div class="toggle-row"><span>Верхние уведомления</span><button class="switch ${s.topNotifications?'on':''}" data-act="toggle-setting" data-key="topNotifications"></button></div>
         </div>
 
         <!-- Телефон (LIVE animations & sounds!) -->
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <b>Телефон</b><span class="live-pill">● Работает</span>
+            <b>Телефон</b>
           </div>
           <div class="toggle-row">
-            <div><div>Анимации телефона</div><div style="font-size:10.5px;color:var(--text-dim);">При выключении переходы мгновенные</div></div>
+            <div><div>Анимации телефона</div><div style="font-size:var(--text-caption);color:var(--text-dim);">При выключении переходы мгновенные</div></div>
             <button class="switch ${s.animations?'on':''}" data-act="toggle-setting" data-key="animations"></button>
           </div>
           <div class="toggle-row"><span>Звуки интерфейса и рингтон</span><button class="switch ${s.soundEnabled?'on':''}" data-act="toggle-setting" data-key="soundEnabled"></button></div>
@@ -740,16 +739,16 @@ window.SimPulseWorldUI = (function () {
         <!-- Разговоры и автономность симов (LIVE!) -->
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <b>Автономность и живой город</b><span class="live-pill">● Работает</span>
+            <b>Автономность и живой город</b>
           </div>
           <div class="toggle-row">
-            <div><div>Автономные события симов</div><div style="font-size:10.5px;color:var(--text-dim);">Симы сами пишут, звонят, говорят на участке и постят</div></div>
+            <div><div>Автономные события симов</div><div style="font-size:var(--text-caption);color:var(--text-dim);">Симы сами пишут, звонят, говорят на участке и постят</div></div>
             <button class="switch ${s.autoReplies?'on':''}" data-act="toggle-setting" data-key="autoReplies"></button>
           </div>
           <div class="toggle-row">
             <div>
               <div>Интеграция WickedWhims (18+, опционально)</div>
-              <div style="font-size:10.5px;color:var(--text-dim);">${app.state.wickedWhimsInstalled ? '● WickedWhims обнаружен · короткие реплики без явных описаний' : '○ WickedWhims не установлен · обычные диалоги работают штатно'}</div>
+              <div style="font-size:var(--text-caption);color:var(--text-dim);">${app.state.wickedWhimsInstalled ? '● WickedWhims обнаружен · короткие реплики без явных описаний' : '○ WickedWhims не установлен · обычные диалоги работают штатно'}</div>
             </div>
             <button class="switch ${s.wickedWhimsEnabled?'on':''}" data-act="toggle-setting" data-key="wickedWhimsEnabled"></button>
           </div>
@@ -770,7 +769,7 @@ window.SimPulseWorldUI = (function () {
         <!-- Голос (LIVE Web Speech TTS!) -->
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <b>Голос симов (TTS)</b><span class="live-pill">● Работает</span>
+            <b>Голос симов (TTS)</b><span class="demo-pill">${window.speechSynthesis ? 'Системный синтез речи' : 'Недоступен'}</span>
           </div>
           <div class="toggle-row"><span>Озвучивать реплики вслух</span><button class="switch ${s.voiceEnabled?'on':''}" data-act="toggle-setting" data-key="voiceEnabled"></button></div>
           <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
@@ -782,7 +781,7 @@ window.SimPulseWorldUI = (function () {
         <!-- Язык -->
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <b>Язык общения AI</b><span class="live-pill">● Работает</span>
+            <b>Язык общения AI</b>
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
             ${langs.map(l => `<button class="btn btn-sm ${s.language===l.id?'btn-primary':''}" data-act="set-setting" data-key="language" data-val="${l.id}">${l.label}</button>`).join('')}
@@ -795,16 +794,18 @@ window.SimPulseWorldUI = (function () {
             const bk = app.state.backend || {};
             const cfg = app.ui.backendConfig || {};
             const usage = app.ui.backendUsage || {};
-            const statusPill = bk.connected
-              ? (bk.aiReady ? '<span class="live-pill">● Сервер · AI готов</span>' : '<span class="live-pill">● Сервер · Fallback</span>')
-              : '<span class="demo-pill">○ Сервер не запущен</span>';
+            const usageKnown = Number.isFinite(usage.todayRequests) && Number.isFinite(usage.dailyLimit);
+            const exhausted = usageKnown && usage.todayRequests >= usage.dailyLimit;
+            const statusPill = exhausted ? '<span class="demo-pill">Дневной лимит исчерпан</span>' : bk.connected
+              ? (bk.aiReady ? '<span class="live-pill">● Сервер · AI настроен</span>' : '<span class="live-pill">● Сервер · AI не настроен</span>')
+              : '<span class="demo-pill">○ Нет связи с сервером</span>';
             const prov = cfg.provider || 'openrouter';
             return `
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
                 <b>AI, сервер и расход</b>${statusPill}
               </div>
               <div style="font-size:11px;color:var(--text-dim);margin-bottom:8px;">
-                Запросы сегодня: <b>${usage.todayRequests || 0} / ${usage.dailyLimit || cfg.dailyLimit || 500}</b> · Токены: <b>${usage.todayTokens || 0}</b> · Задержка: <b>${usage.avgLatencyMs || 0} мс</b>
+                Запросы сегодня: <b>${usageKnown ? esc(String(usage.todayRequests)) + ' / ' + esc(String(usage.dailyLimit)) : 'нет данных'}</b> · Токены: <b>${Number.isFinite(usage.todayTokens) ? usage.todayTokens : '—'}</b> · Задержка: <b>${Number.isFinite(usage.avgLatencyMs) ? usage.avgLatencyMs + ' мс' : '—'}</b>
               </div>
               <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;">
                 <input class="sp-input" id="bk-url" placeholder="URL сервера SimPulse" value="${esc(s.backendUrl || 'http://127.0.0.1:41938')}" />
@@ -819,7 +820,7 @@ window.SimPulseWorldUI = (function () {
                 </select>
                 <input class="sp-input" id="bk-base-url" placeholder="Base URL (например https://openrouter.ai/api/v1)" value="${esc(cfg.baseUrl || 'https://openrouter.ai/api/v1')}" />
                 <input class="sp-input" id="bk-model" placeholder="Модель (например openai/gpt-4o-mini)" value="${esc(cfg.model || 'openai/gpt-4o-mini')}" />
-                <input class="sp-input" id="bk-api-key" type="password" placeholder="${cfg.hasApiKey ? 'Ключ сохранён (' + esc(cfg.apiKeyMasked) + ') — оставьте пустым' : 'API Key (не нужен для Ollama/LM Studio)'}" value="" />
+                <input class="sp-input" id="bk-api-key" type="password" placeholder="${cfg.hasApiKey ? 'Ключ сохранён — оставьте пустым' : 'API Key (не нужен для Ollama/LM Studio)'}" value="" />
                 <select class="sp-input" id="bk-style-preset">
                   <option value="realism" ${(cfg.stylePreset||'realism')==='realism'?'selected':''}>Стиль: Реализм</option>
                   <option value="drama" ${cfg.stylePreset==='drama'?'selected':''}>Стиль: Драма и интриги</option>
@@ -834,7 +835,9 @@ window.SimPulseWorldUI = (function () {
                 <button class="btn btn-sm" data-act="backend-test">Проверить связь</button>
                 <button class="btn btn-sm" data-act="demo-open-sim-menu">💬 Меню сима</button>
                 <button class="btn btn-sm" data-act="trigger-incoming-call">📞 Звонок</button>
-                <button class="btn btn-sm btn-danger" data-act="clear-history">Сброс истории</button>
+                <button class="btn btn-sm" data-act="bridge-diagnostics">Диагностика моста</button>
+                ${app.ui.diagnosticText ? `<div>${esc(app.ui.diagnosticText)}</div>` : ''}
+                ${app.ui.clearHistoryArmed ? `<div class="card"><b>Удалить переписки и записи дневника из этого сохранения?</b><p>Действие необратимо. Память AI на сервере и локальные черновики не удаляются.</p><button class="btn btn-sm" data-act="clear-history-cancel">Отмена</button> <button class="btn btn-sm btn-danger" data-act="clear-history-confirm">Удалить переписки и дневник</button></div>` : `<button class="btn btn-sm btn-danger" data-act="clear-history" ${!app.ui.scope || app.ui.clearHistoryBusy ? 'disabled' : ''}>Очистить локальную историю…</button>`}
               </div>`;
           })()}
         </div>
@@ -967,7 +970,7 @@ window.SimPulseWorldUI = (function () {
         <span class="live-pill">● Видоискатель</span>
         <span style="font-size:11px;color:rgba(225,238,255,0.88);">Вращайте камеру в игре (ПКМ / WASD / Колесо)</span>
         <div class="vf-divider"></div>
-        <span style="font-size:10.5px;color:var(--text-dim);">Навести:</span>
+        <span style="font-size:var(--text-caption);color:var(--text-dim);">Навести:</span>
         <button class="btn btn-sm" data-act="cam-focus-sim" data-sim="active">${esc(activeSim.firstName || 'Мой сим')}</button>
         ${onLotSims.map(c => `<button class="btn btn-sm" data-act="cam-focus-sim" data-sim="${esc(c.id)}">${esc(c.firstName || c.name)}</button>`).join('')}
         <button class="btn btn-sm" data-act="cam-toggle-tab" title="Переключить свободную камеру The Sims 4 (Tab)">🎥 Tab-камера</button>

@@ -9,26 +9,12 @@ Safety & design guarantees:
 - Immediately stops all scene bubbles when the scene ends or is cancelled.
 """
 import time
+import threading
+import queue
+import itertools
 
 
 ADULT_AGE_KEYS = ("YOUNGADULT", "YOUNG_ADULT", "ADULT", "ELDER")
-
-TASTEFUL_SCENE_LINES = [
-    "Мне так хорошо рядом с тобой…",
-    "Никуда не торопись, этот момент только наш.",
-    "Ты сегодня особенно очарователен.",
-    "Рядом с тобой обо всём остальном просто забываешь.",
-    "Не отпускай меня…",
-]
-
-TASTEFUL_SCENE_LINES_F = [
-    "Мне так хорошо рядом с тобой…",
-    "Никуда не торопись, этот момент только наш.",
-    "Ты сегодня особенно очаровательна.",
-    "Рядом с тобой обо всём остальном просто забываешь.",
-    "Не отпускай меня…",
-]
-
 
 def is_wickedwhims_installed():
     """Returns True only if WickedWhims script modules are loaded in TS4."""
@@ -95,6 +81,8 @@ class WickedWhimsSceneWatcher(object):
         self._last_line_ts = 0.0
         self._lines_emitted = 0
         self._last_poll_ts = 0.0
+        self._generation = 0
+        self._results = queue.Queue()
 
     def is_scene_active(self):
         return self._active_scene_key is not None
@@ -102,6 +90,7 @@ class WickedWhimsSceneWatcher(object):
     def stop_scene(self):
         """Immediately clears active scene state so no further bubbles can emit."""
         self._active_scene_key = None
+        self._generation += 1
         self._lines_emitted = 0
 
     def poll(self):
@@ -146,16 +135,29 @@ class WickedWhimsSceneWatcher(object):
             self.stop_scene()
             return None
 
-        elig = self.bridge.evaluate_romantic_eligibility(active_info, partner_info, require_adults_only=True)
-        if not elig.get("intimateAllowed"):
+        ids = [str(getattr(p, "sim_id", "") or "") for p in participants]
+        if (len(ids) > 8 or "" in ids or len(set(ids)) != len(ids) or str(active_info.sim_id) not in ids
+                or any(not self.bridge.evaluate_romantic_eligibility(a, b, require_adults_only=True).get("intimateAllowed")
+                       for a, b in itertools.combinations(participants, 2))):
             self.stop_scene()
             return None
 
-        scene_key = tuple(sorted(str(getattr(p, "sim_id", "")) for p in participants))
+        scene_key = (str(active_info.sim_id), tuple(sorted(ids)))
         if self._active_scene_key != scene_key:
+            self._generation += 1
             self._active_scene_key = scene_key
             self._lines_emitted = 0
             self._last_line_ts = 0.0
+
+        # Apply responses only on the TS4 thread, after revalidating this exact scene.
+        while True:
+            try:
+                gen, result_key, bubble = self._results.get_nowait()
+            except queue.Empty:
+                break
+            if gen == self._generation and result_key == scene_key:
+                self.store.push_event("autonomous_bubble", {"bubble": bubble})
+                return bubble
 
         # Rate-limit: max 3 tasteful lines per scene, at least 28s apart
         if self._lines_emitted >= 3 or (now - self._last_line_ts) < 28.0:
@@ -166,45 +168,28 @@ class WickedWhimsSceneWatcher(object):
         speaker = partner_info
         speaker_id = str(getattr(speaker, "sim_id", ""))
         speaker_name = "{} {}".format(getattr(speaker, "first_name", "Сим"), getattr(speaker, "last_name", "")).strip()
-        active_is_female = bool(getattr(active_info, "is_female", False))
-        pool = TASTEFUL_SCENE_LINES_F if active_is_female else TASTEFUL_SCENE_LINES
-        line_text = pool[(self._lines_emitted - 1) % len(pool)]
-
-        if self.backend is not None:
-            try:
-                res = self.backend.post("/api/ai/scene_line", {
-                    "speakerSim": {
-                        "id": speaker_id,
-                        "name": speaker_name,
-                        "gender": "female" if getattr(speaker, "is_female", False) else "male",
-                        "ageKey": self.bridge._read_age_info(speaker)["ageKey"],
-                    },
-                    "partnerSim": {
-                        "id": str(active_info.sim_id),
-                        "name": "{} {}".format(active_info.first_name, active_info.last_name).strip(),
-                        "gender": "female" if active_is_female else "male",
-                        "ageKey": self.bridge._read_age_info(active_info)["ageKey"],
-                    },
-                    "lotName": (self.bridge.get_snapshot().get("lot") or {}).get("name", ""),
-                }, timeout=4.0)
-                if res and res.get("ok") and res.get("text"):
-                    line_text = str(res["text"]).strip()
-            except Exception:
-                pass
-
-        # Re-verify scene is still active before pushing bubble!
-        still_participants = _get_ww_active_scene_participants(active_info)
-        if len(still_participants) < 2:
-            self.stop_scene()
+        bubble = {"id": "ww-" + str(int(now * 1000)), "simId": speaker_id, "simName": speaker_name,
+                  "emotion": "flirty", "sceneTag": "ww"}
+        payload = {
+            # Reached only after all ages and all pairwise relations were verified.
+            "relationshipVerified": True,
+            "speakerSim": {"id": speaker_id, "name": speaker_name, "ageKey": self.bridge._read_age_info(speaker)["ageKey"]},
+            "partnerSim": {"id": str(active_info.sim_id), "name": "{} {}".format(active_info.first_name, active_info.last_name).strip(),
+                           "ageKey": self.bridge._read_age_info(active_info)["ageKey"]},
+            "lotName": (self.bridge.get_snapshot().get("lot") or {}).get("name", "")}
+        if self.backend is None:
             return None
-
-        bubble = {
-            "id": "ww-" + str(int(now * 1000)),
-            "simId": speaker_id,
-            "simName": speaker_name,
-            "text": line_text,
-            "emotion": "flirty",
-            "sceneTag": "ww",
-        }
-        self.store.push_event("lot_bubble", bubble)
-        return bubble
+        gen = self._generation
+        def worker():
+            try:
+                res = self.backend.post("/api/ai/scene_line", payload, timeout=9.0) or {}
+                if (res.get("blocked") or not res.get("ok") or res.get("mode") != "ai"
+                        or not isinstance(res.get("text"), str) or not res["text"].strip()):
+                    return
+                bubble["text"] = res["text"].strip()[:110]
+                bubble["mode"] = "ai"
+            except Exception:
+                return
+            self._results.put((gen, scene_key, bubble))
+        threading.Thread(target=worker, name="SimPulseSceneAI", daemon=True).start()
+        return None

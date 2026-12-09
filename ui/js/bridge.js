@@ -1,6 +1,5 @@
 // Bridge between SimPulse WebView2 UI, C# Overlay Host, and Python TS4 HTTP API
 window.SimPulseBridge = (function () {
-  const API_BASE = 'http://127.0.0.1:41937';
   const hasHost = !!(window.chrome && window.chrome.webview);
 
   function postHost(msg) {
@@ -9,22 +8,34 @@ window.SimPulseBridge = (function () {
     }
   }
 
-  async function apiGet(path) {
-    const res = await fetch(API_BASE + path, { cache: 'no-store' });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return res.json();
+  // Same origin in game and preview; the native host adds bridge auth, never JS.
+  let expected = {};
+  function setSaveSlot(slot, actor, scene) {
+    expected = slot ? {expectedSaveSlot: slot, expectedActorId: String(actor || ''), expectedSceneId: String(scene || '')} : {};
   }
-
-  async function apiPost(path, body) {
-    const res = await fetch(API_BASE + path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body || {}),
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return res.json();
+  async function request(path, body) {
+    if (!path.startsWith('/api/')) throw new Error('Invalid API path');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), body ? 65000 : 10000);
+    try {
+      const opts = { cache: 'no-store', signal: controller.signal, redirect: 'error' };
+      if (body) Object.assign(opts, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({}, expected, body)),
+      });
+      const res = await fetch(path, opts);
+      const data = await res.json();
+      if (!res.ok) {
+        const err = new Error(data.error || data.message || ('HTTP ' + res.status));
+        err.code = data.reasonCode || data.code || '';
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    } finally { clearTimeout(timer); }
   }
-
+  const apiGet = path => request(path);
+  const apiPost = (path, body) => request(path, body || {});
   // Send visible interactive bounding rects to C# host for SetWindowRgn hit-testing
   let _rectRaf = null;
   let _lastRectsPayload = null;
@@ -139,6 +150,9 @@ window.SimPulseBridge = (function () {
         Object.keys(_captureWaiters).forEach(k => { _captureWaiters[k](false); delete _captureWaiters[k]; });
         return;
       }
+      // DOM may have posted rectangles before initial navigation was committed.
+      // Report even identical geometry when native navigation completes.
+      if (msg === 'HOST_READY') { _lastRectsPayload = null; scheduleHitRectsSync(); }
       cb(msg);
     });
   }
@@ -147,6 +161,7 @@ window.SimPulseBridge = (function () {
 
   return {
     hasHost,
+    setSaveSlot,
     apiGet,
     apiPost,
     syncHitRects,
